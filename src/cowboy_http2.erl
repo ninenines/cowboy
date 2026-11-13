@@ -1593,9 +1593,60 @@ terminate_linger_loop(State=#state{socket=Socket}, TimerRef, Messages) ->
 		{Passive, Socket} when Passive =:= tcp_passive; Passive =:= ssl_passive ->
 			terminate_linger_before_loop(State, TimerRef, Messages);
 		{timeout, TimerRef, linger_timeout} ->
-			ok;
+			terminate_linger_timeout(State, Messages);
+		{timeout, TimerRef, {send_timeout, Deadline}} ->
+			terminate_send_timeout(State, Messages, Deadline);
 		_ ->
 			terminate_linger_loop(State, TimerRef, Messages)
+	end.
+
+%% {linger, {true, 0}} avoids the port leak (erlang/otp#9529) but
+%% makes the kernel discard unsent data and reset the connection
+%% (cowboy#1753). sendfile has already reached the kernel when it
+%% returns; gen_tcp:send may return with data still queued in
+%% inet_drv. When the linger timeout fires we wait up to
+%% send_timeout for that queue to drain, then disable linger.
+%% Restoring {true, N} would block the scheduler on close, and
+%% leaving {true, 0} would discard the data. The deadline is fixed
+%% when the linger timeout fires, so a slow client cannot hold the
+%% process open. After we disable linger the operating system may
+%% keep sending. We do the same while the listener or the node is
+%% shutting down; the Ranch shutdown timeout may kill the process
+%% first and reset the connection.
+terminate_linger_timeout(State=#state{socket=Socket, transport=Transport}, Messages) ->
+	case Transport:getopts(Socket, [send_timeout]) of
+		{ok, [{send_timeout, infinity}]} ->
+			terminate_send_timeout(State, Messages, infinity);
+		{ok, [{send_timeout, SendTimeout}]} ->
+			terminate_send_timeout(State, Messages,
+				erlang:monotonic_time(millisecond) + SendTimeout);
+		_ ->
+			ok
+	end.
+
+terminate_send_timeout(State=#state{socket=Socket, transport=Transport},
+		Messages, Deadline) ->
+	case Transport:getstat(Socket, [send_pend]) of
+		{ok, [{send_pend, 0}]} ->
+			_ = Transport:setopts(Socket, [{linger, {false, 0}}]),
+			ok;
+		%% The socket backend does not report send_pend: its
+		%% gen_tcp:send only returns once the kernel has accepted
+		%% all the data, so nothing is ever queued.
+		{ok, []} ->
+			_ = Transport:setopts(Socket, [{linger, {false, 0}}]),
+			ok;
+		{ok, [{send_pend, _}]} ->
+			Now = erlang:monotonic_time(millisecond),
+			if
+				Deadline =:= infinity; Now < Deadline ->
+					TimerRef = erlang:start_timer(100, self(), {send_timeout, Deadline}),
+					terminate_linger_loop(State, TimerRef, Messages);
+				true ->
+					ok
+			end;
+		_ ->
+			ok
 	end.
 
 %% @todo Don't send an RST_STREAM if one was already sent.

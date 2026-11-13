@@ -31,21 +31,36 @@
 -include_lib("stdlib/include/assert.hrl").
 
 all() ->
+	%% @todo Add the socket_backend group once on Ranch 2.5 (inet_backend first).
 	[{group, clear_no_parallel}, {group, clear}].
 
 groups() ->
+	NoParallel = [graceful_shutdown_listener, linger_timeout_stop_listener,
+		linger_timeout_stop_listener_queued_data],
+	%% On Windows the connection may stay open instead of
+	%% being reset.
+	NoWindows = case os:type() of
+		{win32, _} -> [linger_timeout_slow_client_deadline];
+		_ -> []
+	end,
 	[
 		%% cowboy:stop_listener can be slow when called many times
-		%% in parallel so we must run this test separately from the others.
-		{clear_no_parallel, [], [graceful_shutdown_listener]},
-		{clear, [parallel], ct_helper:all(?MODULE) -- [graceful_shutdown_listener]}
+		%% in parallel so we must run these tests separately from the others.
+		{clear_no_parallel, [], NoParallel},
+		{clear, [parallel], ct_helper:all(?MODULE) -- (NoParallel ++ NoWindows)},
+		%% These tests run against a listener using the socket backend.
+		{socket_backend, [parallel], [linger_timeout_slow_client]}
 	].
 
+init_per_group(socket_backend, Config) ->
+	[{inet_backend, socket}|Config];
 init_per_group(Name, Config) ->
 	cowboy_test:init_http(Name, #{
 		env => #{dispatch => init_dispatch(Config)}
 	}, Config).
 
+end_per_group(socket_backend, _) ->
+	ok;
 end_per_group(Name, _) ->
 	cowboy:stop_listener(Name).
 
@@ -1047,6 +1062,271 @@ invalid_response_headers_early_error_ignore(Config) ->
 		cowboy:stop_listener(?FUNCTION_NAME)
 	end.
 
+linger_timeout_0_slow_client(Config) ->
+	doc("The connection must be closed immediately, discarding "
+		"the data still queued for sending, when linger_timeout is 0."),
+	%% The high watermark allows queueing the whole response without blocking.
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME,
+			[{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}], #{
+		env => #{dispatch => init_dispatch(Config)},
+		linger_timeout => 0
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		Client = raw_open([{type, tcp}, {port, Port}, {opts, [{recbuf, 4096}]}|Config]),
+		timer:sleep(100),
+		[ConnPid] = ranch:procs(?FUNCTION_NAME, connections),
+		MRef = monitor(process, ConnPid),
+		ok = raw_send(Client, "GET /resp/stream_body/large HTTP/1.0\r\nhost: localhost\r\n\r\n"),
+		%% The connection process would otherwise wait for
+		%% the default send_timeout of 30 seconds.
+		receive {'DOWN', MRef, process, ConnPid, _} -> ok after 5000 -> error(timeout) end,
+		{error, closed} = raw_recv(Client, 4000000, 1000)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+linger_timeout_slow_client(Config) ->
+	doc("Data still queued for sending when the linger timeout expires "
+		"must reach clients that read slowly, including the data left "
+		"in the kernel buffers after the connection process exits."),
+	%% The high watermark allows queueing the whole response without blocking.
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [Opt || Opt = {inet_backend, _} <- Config]
+		++ [{port, 0}, {sndbuf, 212992}, {high_watermark, 64000000}], #{
+			env => #{dispatch => init_dispatch(Config)},
+			linger_timeout => 100
+		}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		Client = raw_open([{type, tcp}, {port, Port}, {opts, [{recbuf, 4096}]}|Config]),
+		ok = raw_send(Client, "GET /resp/stream_body/large HTTP/1.0\r\nhost: localhost\r\n\r\n"),
+		timer:sleep(100),
+		[ConnPid] = ranch:procs(?FUNCTION_NAME, connections),
+		MRef = monitor(process, ConnPid),
+		%% Only start reading after the linger timeout has expired. With
+		%% the socket backend the connection process is still sending.
+		timer:sleep(1000),
+		Data = raw_recv_head(Client),
+		{'HTTP/1.1', 200, _, Rest0} = cow_http:parse_status_line(Data),
+		{_, Rest} = cow_http:parse_headers(Rest0),
+		%% Read until the connection process has handed all the data
+		%% to the kernel. How much data the kernel buffers can hold
+		%% depends on the system so we do not assume a size. The
+		%% connection process then exits without waiting for the
+		%% client to read the rest of the data.
+		RecvUntilSent = fun RecvUntilSent(Acc) ->
+			case do_is_send_queue_empty(ConnPid) of
+				true ->
+					Acc;
+				false ->
+					case raw_recv(Client, 0, 10000) of
+						{ok, Bin} ->
+							RecvUntilSent(<<Acc/binary, Bin/binary>>);
+						%% The client may read everything before the process is seen in the loop.
+						{error, closed} ->
+							Acc
+					end
+			end
+		end,
+		Body0 = RecvUntilSent(Rest),
+		receive {'DOWN', MRef, process, ConnPid, _} -> ok after 5000 -> error(timeout) end,
+		Recv = fun Recv(Acc) ->
+			case raw_recv(Client, 0, 1000) of
+				{ok, Bin} -> Recv(<<Acc/binary, Bin/binary>>);
+				{error, closed} -> Acc;
+				%% The socket was already seen closed in RecvUntilSent.
+				{error, enotconn} -> Acc
+			end
+		end,
+		Body1 = Recv(<<>>),
+		true = (byte_size(Body1) > 0) orelse (Body0 =:= <<0:32000000>>),
+		%% The whole response body was received.
+		true = <<Body0/binary, Body1/binary>> =:= <<0:32000000>>
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+linger_timeout_slow_client_deadline(Config) ->
+	doc("The connection must be reset once send_timeout has elapsed after "
+		"the linger timeout, even if the client keeps reading, when data "
+		"is still queued for sending."),
+	%% The high watermark allows queueing the whole response without blocking.
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME,
+			[{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}, {send_timeout, 1000}], #{
+		env => #{dispatch => init_dispatch(Config)},
+		linger_timeout => 100
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		Client = raw_open([{type, tcp}, {port, Port}, {opts, [{recbuf, 4096}]}|Config]),
+		ok = raw_send(Client, "GET /resp/stream_body/large HTTP/1.0\r\nhost: localhost\r\n\r\n"),
+		Data = raw_recv_head(Client),
+		[ConnPid] = ranch:procs(?FUNCTION_NAME, connections),
+		MRef = monitor(process, ConnPid),
+		{'HTTP/1.1', 200, _, Rest0} = cow_http:parse_status_line(Data),
+		{_, Rest} = cow_http:parse_headers(Rest0),
+		%% Read 500000 bytes every 300ms, about 2.4s in total,
+		%% until the connection gets reset.
+		Recv = fun
+			Recv(0) ->
+				ok;
+			Recv(Left) ->
+				Len = min(Left, 500000),
+				case raw_recv(Client, Len, 5000) of
+					{ok, _} ->
+						timer:sleep(300),
+						Recv(Left - Len);
+					{error, closed} ->
+						{closed, Left}
+				end
+		end,
+		Size = 4000000 - byte_size(Rest),
+		{closed, Left} = Recv(Size),
+		%% Data is sent until the deadline.
+		true = Left =< Size - 1000000,
+		%% The connection process exits around 100ms + 1000ms.
+		receive {'DOWN', MRef, process, ConnPid, _} -> ok after 1000 -> error(timeout) end
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+linger_timeout_slow_client_send_timeout_infinity(Config) ->
+	doc("Data still queued for sending when the linger timeout expires "
+		"must reach clients that read slowly when send_timeout is infinity."),
+	%% The high watermark allows queueing the whole response without blocking.
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME,
+			[{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}, {send_timeout, infinity}], #{
+		env => #{dispatch => init_dispatch(Config)},
+		linger_timeout => 100
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		Client = raw_open([{type, tcp}, {port, Port}, {opts, [{recbuf, 4096}]}|Config]),
+		ok = raw_send(Client, "GET /resp/stream_body/large HTTP/1.0\r\nhost: localhost\r\n\r\n"),
+		%% Only start reading after the linger timeout has expired.
+		timer:sleep(1000),
+		Data = raw_recv_head(Client),
+		{'HTTP/1.1', 200, _, Rest0} = cow_http:parse_status_line(Data),
+		{_, Rest} = cow_http:parse_headers(Rest0),
+		Bits = 32000000 - bit_size(Rest),
+		raw_expect_recv(Client, <<0:Bits>>),
+		{error, closed} = raw_recv(Client, 1, 1000)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+linger_timeout_stop_listener(Config) ->
+	doc("The connection process must keep waiting for queued data to be "
+		"sent when the listener is stopped during the linger loop, until "
+		"it gets killed once the Ranch shutdown timeout expires."),
+	%% The high watermark allows queueing the whole response without blocking.
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, #{
+		socket_opts => [{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}],
+		shutdown => 1000
+	}, #{
+		env => #{dispatch => init_dispatch(Config)},
+		linger_timeout => 100
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	Client = raw_open([{type, tcp}, {port, Port}, {opts, [{recbuf, 4096}]}|Config]),
+	ok = raw_send(Client, "GET /resp/stream_body/large HTTP/1.0\r\nhost: localhost\r\n\r\n"),
+	_ = raw_recv_head(Client),
+	[ConnPid] = ranch:procs(?FUNCTION_NAME, connections),
+	ok = do_wait_for_linger_loop(ConnPid),
+	%% The client does not read. The connection process waits for the
+	%% data to be sent until the Ranch shutdown timeout expires, well
+	%% before the default send_timeout.
+	{Time, ok} = timer:tc(cowboy, stop_listener, [?FUNCTION_NAME]),
+	true = Time >= 1000000,
+	true = Time < 5000000.
+
+linger_timeout_stop_listener_queued_data(Config) ->
+	doc("When the listener is stopped, data still queued for sending must "
+		"reach clients that read it, without waiting past the Ranch shutdown "
+		"timeout for clients that do not, including when the response is "
+		"still being sent."),
+	%% The high watermark allows queueing the whole response without blocking.
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, #{
+		socket_opts => [{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}],
+		shutdown => 3000
+	}, #{
+		env => #{dispatch => init_dispatch(Config)},
+		linger_timeout => 1500
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	%% The slow client's response is still being sent when the listener is
+	%% stopped. The slow client does not read.
+	Slow = raw_open([{type, tcp}, {port, Port}, {opts, [{recbuf, 4096}]}|Config]),
+	ok = raw_send(Slow, "GET /resp/stream_body/large_delayed_fin HTTP/1.1\r\nhost: localhost\r\n\r\n"),
+	_ = raw_recv_head(Slow),
+	[SlowPid] = ranch:procs(?FUNCTION_NAME, connections),
+	%% The fast client's response is queued and the connection
+	%% process is in the linger loop when the listener is stopped.
+	Fast = raw_open([{type, tcp}, {port, Port}, {opts, [{recbuf, 4096}]}|Config]),
+	ok = raw_send(Fast, "GET /resp/stream_body/large HTTP/1.0\r\nhost: localhost\r\n\r\n"),
+	Data = raw_recv_head(Fast),
+	[FastPid] = ranch:procs(?FUNCTION_NAME, connections) -- [SlowPid],
+	ok = do_wait_for_linger_loop(FastPid),
+	Self = self(),
+	_ = spawn_link(fun() ->
+		Self ! {stop_listener, timer:tc(cowboy, stop_listener, [?FUNCTION_NAME])}
+	end),
+	%% The fast client reads the whole response.
+	{'HTTP/1.1', 200, _, Rest0} = cow_http:parse_status_line(Data),
+	{_, Rest} = cow_http:parse_headers(Rest0),
+	Bits = 32000000 - bit_size(Rest),
+	raw_expect_recv(Fast, <<0:Bits>>),
+	{error, closed} = raw_recv(Fast, 1, 5000),
+	%% The linger timeout still applies to the slow client's connection.
+	ok = do_wait_for_linger_loop(SlowPid),
+	%% The connection process waits for the data queued for the slow
+	%% client to be sent until it gets killed once the Ranch shutdown
+	%% timeout expires, well before the default send_timeout.
+	receive
+		{stop_listener, {Time, ok}} ->
+			true = Time >= 3000000,
+			true = Time < 7000000
+	after 10000 ->
+		error(timeout)
+	end.
+
+linger_timeout_system_terminate_queued_data(Config) ->
+	doc("When sys:terminate/2 is called before the linger loop, the "
+		"connection process must still wait for queued data to be sent "
+		"up to send_timeout after the linger timeout expired."),
+	%% The high watermark allows queueing the whole response without blocking.
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}, {sndbuf, 4096},
+			{high_watermark, 64000000}, {send_timeout, 2000}], #{
+		env => #{dispatch => init_dispatch(Config)},
+		linger_timeout => 100
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		Client = raw_open([{type, tcp}, {port, Port}, {opts, [{recbuf, 4096}]}|Config]),
+		ok = raw_send(Client, "GET /resp/stream_body/large_delayed_fin HTTP/1.1\r\nhost: localhost\r\n\r\n"),
+		_ = raw_recv_head(Client),
+		[ConnPid] = ranch:procs(?FUNCTION_NAME, connections),
+		MRef = monitor(process, ConnPid),
+		%% The response is still being sent and the client does not read.
+		ok = sys:terminate(ConnPid, shutdown),
+		ok = do_wait_for_linger_loop(ConnPid),
+		%% The connection process keeps waiting for the data to be sent
+		%% after the linger timeout expired.
+		receive
+			{'DOWN', MRef, process, ConnPid, _} -> error(down)
+		after 1000 ->
+			ok
+		end,
+		%% It gives up about send_timeout after the linger timeout expired.
+		receive
+			{'DOWN', MRef, process, ConnPid, _} -> ok
+		after 3000 ->
+			error(timeout)
+		end
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
 max_authority_length_host_header(Config) ->
 	doc("Confirm the max_authority_length option correctly limits "
 		"the length of the authority component in the host header."),
@@ -1631,4 +1911,47 @@ send_timeout_close(_Config) ->
 		false = erlang:is_process_alive(ServerPid)
 	after
 		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+%% Wait for a connection process to enter the linger loop.
+do_wait_for_linger_loop(Pid) ->
+	do_wait_for_linger_loop(Pid, 500).
+
+do_wait_for_linger_loop(_, 0) ->
+	error(timeout);
+do_wait_for_linger_loop(Pid, N) ->
+	case process_info(Pid, current_function) of
+		{current_function, {_, terminate_linger_loop, _}} ->
+			ok;
+		{current_function, _} ->
+			timer:sleep(10),
+			do_wait_for_linger_loop(Pid, N - 1)
+	end.
+
+%% Whether a connection process in the linger loop has handed all
+%% the data queued for sending to the kernel. Only clear TCP
+%% connections are supported: the TCP port is then owned by the
+%% connection process. The socket backend has no such queue: the
+%% process only enters the linger loop once the kernel has accepted
+%% all the data. A process that already exited has nothing left
+%% to hand to the kernel either.
+do_is_send_queue_empty(Pid) ->
+	case process_info(Pid, [current_function, links]) of
+		[{current_function, {_, terminate_linger_loop, _}}, {links, Links}] ->
+			%% Going through all the ports can take seconds under heavy load.
+			lists:all(fun
+				(Port) when is_port(Port) ->
+					case erlang:port_info(Port, name) of
+						{name, "tcp_inet"} ->
+							inet:getstat(Port, [send_pend]) =:= {ok, [{send_pend, 0}]};
+						_ ->
+							true
+					end;
+				(_) ->
+					true
+			end, Links);
+		[{current_function, _}, _] ->
+			false;
+		undefined ->
+			true
 	end.
