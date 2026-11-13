@@ -171,6 +171,10 @@
 	%% by the client or by the server through PUSH_PROMISE frames.
 	streams = #{} :: #{cow_http2:streamid() => #stream{}},
 
+	%% Whether the parent process or sys:terminate/2,3
+	%% asked the connection process to stop.
+	stop_requested = false :: boolean(),
+
 	%% Streams can spawn zero or more children which are then managed
 	%% by this module if operating as a supervisor.
 	children = cowboy_children:init() :: cowboy_children:children()
@@ -331,9 +335,10 @@ loop(State=#state{parent=Parent, socket=Socket, transport=Transport,
 		%% System messages.
 		{'EXIT', Parent, shutdown} ->
 			Reason = {stop, {exit, shutdown}, 'Parent process requested shutdown.'},
-			before_loop(initiate_closing(State, Reason), Buffer);
+			before_loop(initiate_closing(State#state{stop_requested=true}, Reason), Buffer);
 		{'EXIT', Parent, Reason} ->
-			terminate(State, {stop, {exit, Reason}, 'Parent process terminated.'});
+			terminate(State#state{stop_requested=true},
+				{stop, {exit, Reason}, 'Parent process terminated.'});
 		{system, From, Request} ->
 			sys:handle_system_msg(Request, From, Parent, ?MODULE, [], {State, Buffer});
 		%% Timeouts.
@@ -1573,16 +1578,16 @@ terminate_linger(State=#state{socket=Socket, transport=Transport, opts=Opts}) ->
 				0 ->
 					ok;
 				infinity ->
-					terminate_linger_before_loop(State, undefined, Transport:messages());
+					terminate_linger_before_loop(State, {linger, undefined}, Transport:messages());
 				Timeout ->
 					TimerRef = erlang:start_timer(Timeout, self(), linger_timeout),
-					terminate_linger_before_loop(State, TimerRef, Transport:messages())
+					terminate_linger_before_loop(State, {linger, TimerRef}, Transport:messages())
 			end;
 		{error, _} ->
 			ok
 	end.
 
-terminate_linger_before_loop(State, TimerRef, Messages) ->
+terminate_linger_before_loop(State, Timer, Messages) ->
 	%% We may already be in active mode when we do this
 	%% but it's OK because we are shutting down anyway.
 	%%
@@ -1590,25 +1595,127 @@ terminate_linger_before_loop(State, TimerRef, Messages) ->
 	%% when an error occurs.
 	case setopts_active(State) of
 		ok ->
-			terminate_linger_loop(State, TimerRef, Messages);
+			terminate_linger_loop(State, Timer, Messages);
 		{error, _} ->
 			ok
 	end.
 
-terminate_linger_loop(State=#state{socket=Socket}, TimerRef, Messages) ->
+terminate_linger_loop(State=#state{parent=Parent, socket=Socket},
+		Timer={_, TimerRef}, Messages) ->
 	receive
 		{OK, Socket, _} when OK =:= element(1, Messages) ->
-			terminate_linger_loop(State, TimerRef, Messages);
+			terminate_linger_loop(State, Timer, Messages);
 		{Closed, Socket} when Closed =:= element(2, Messages) ->
 			ok;
 		{Error, Socket, _} when Error =:= element(3, Messages) ->
 			ok;
 		{Passive, Socket} when Passive =:= tcp_passive; Passive =:= ssl_passive ->
-			terminate_linger_before_loop(State, TimerRef, Messages);
+			terminate_linger_before_loop(State, Timer, Messages);
 		{timeout, TimerRef, linger_timeout} ->
-			ok;
+			terminate_linger_timeout(State, Messages);
+		{timeout, TimerRef, {send_timeout, Deadline}} ->
+			terminate_linger_flush(State, Messages, Deadline);
+		%% When the listener or the node shuts down we stop waiting
+		%% for queued data to be sent, as we would have done had
+		%% the 'EXIT' message been received before the linger loop.
+		{'EXIT', Parent, _} ->
+			case Timer of
+				{linger, _} ->
+					terminate_linger_loop(State#state{stop_requested=true},
+						Timer, Messages);
+				{send_timeout, _} ->
+					terminate_linger_stop(State, Messages)
+			end;
 		_ ->
-			terminate_linger_loop(State, TimerRef, Messages)
+			terminate_linger_loop(State, Timer, Messages)
+	end.
+
+%% We set {linger, {true, 0}} before the linger loop because when
+%% the owner process of a port exits, the port keeps flushing its
+%% driver queue until it is empty. This never ends when the peer
+%% stops reading: the port outlives the process and prevents the
+%% node from stopping. Only {linger, {true, 0}} makes inet_drv
+%% discard that queue. See erlang/otp#9529.
+%%
+%% But it also makes the kernel discard its own send buffer and
+%% reset the connection, truncating responses that slow clients
+%% have not finished reading. See cowboy#1753. When sendfile
+%% returns all the data is in the kernel. On the other hand
+%% gen_tcp:send can return while a large part of the data is
+%% still queued in inet_drv, waiting for room in the kernel.
+%%
+%% The linger loop therefore uses two different timers. The
+%% linger_timeout timer is always started with the linger_timeout
+%% option. When it triggers we wait for the inet_drv queue to be
+%% empty, checking it every 100ms using send_timeout timers. We
+%% then disable linger so that the port is released immediately
+%% on exit while the kernel delivers the rest of the data in the
+%% background. We do not restore the original linger: with
+%% {true, N} the close would block the scheduler for up to N
+%% seconds when the client does not read. With {true, 0} the
+%% data would be discarded.
+%%
+%% We give up and the connection gets reset when the queue is
+%% still not empty send_timeout after the linger timeout triggered.
+%% This deadline is computed once when the linger timeout triggers
+%% and is given in the send_timeout timer messages. It is not
+%% extended when data gets sent, otherwise a client reading very
+%% slowly could keep the connection process around for as long as
+%% it wants. The deadline only applies to the connection process:
+%% once linger is disabled the operating system may keep sending
+%% the rest of the data after the process exits, within its own
+%% limits. See the security checklist.
+%%
+%% When the listener or the node shuts down or when sys:terminate/2,3
+%% was called we do not wait for queued data to be sent. Otherwise the
+%% connection process may be killed before it closes the socket
+%% gracefully. When this happens before the linger timeout triggers
+%% we stop when it triggers. When this happens while we wait for
+%% the queue to be empty we stop immediately. In both cases the
+%% connection is only closed gracefully if the queue is already empty.
+terminate_linger_timeout(State=#state{stop_requested=true}, Messages) ->
+	terminate_linger_stop(State, Messages);
+terminate_linger_timeout(State=#state{socket=Socket, transport=Transport}, Messages) ->
+	case Transport:getopts(Socket, [send_timeout]) of
+		{ok, [{send_timeout, infinity}]} ->
+			terminate_linger_flush(State, Messages, infinity);
+		{ok, [{send_timeout, SendTimeout}]} ->
+			terminate_linger_flush(State, Messages,
+				erlang:monotonic_time(millisecond) + SendTimeout);
+		_ ->
+			ok
+	end.
+
+%% We check the queue one last time using a deadline already reached.
+terminate_linger_stop(State, Messages) ->
+	terminate_linger_flush(State, Messages, erlang:monotonic_time(millisecond)).
+
+terminate_linger_flush(State=#state{socket=Socket, transport=Transport},
+		Messages, Deadline) ->
+	case Transport:getstat(Socket, [send_pend]) of
+		{ok, [{send_pend, 0}]} ->
+			_ = Transport:setopts(Socket, [{linger, {false, 0}}]),
+			ok;
+		%% The socket backend does not report send_pend: its
+		%% gen_tcp:send only returns once the kernel has accepted
+		%% all the data, so nothing is ever queued.
+		{ok, []} ->
+			_ = Transport:setopts(Socket, [{linger, {false, 0}}]),
+			ok;
+		{ok, [{send_pend, _}]} ->
+			terminate_linger_flush_wait(State, Messages, Deadline);
+		_ ->
+			ok
+	end.
+
+terminate_linger_flush_wait(State, Messages, Deadline) ->
+	Now = erlang:monotonic_time(millisecond),
+	if
+		Deadline =:= infinity; Now < Deadline ->
+			TimerRef = erlang:start_timer(100, self(), {send_timeout, Deadline}),
+			terminate_linger_loop(State, {send_timeout, TimerRef}, Messages);
+		true ->
+			ok
 	end.
 
 %% @todo Don't send an RST_STREAM if one was already sent.
@@ -1737,7 +1844,7 @@ system_continue(_, _, {State, Buffer}) ->
 
 system_terminate(Reason0, _, _, {State, Buffer}) ->
 	Reason = {stop, {exit, Reason0}, 'sys:terminate/2,3 was called.'},
-	before_loop(initiate_closing(State, Reason), Buffer).
+	before_loop(initiate_closing(State#state{stop_requested=true}, Reason), Buffer).
 
 -spec system_code_change(Misc, _, _, _) -> {ok, Misc} when Misc::{#state{}, binary()}.
 
