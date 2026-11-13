@@ -1582,7 +1582,11 @@ terminate_linger_before_loop(State, TimerRef, Messages) ->
 			ok
 	end.
 
-terminate_linger_loop(State=#state{socket=Socket}, TimerRef, Messages) ->
+%% State of the linger loop when handling system messages.
+-type linger_misc() :: {linger, #state{}, reference() | undefined, tuple()}.
+
+terminate_linger_loop(State=#state{parent=Parent, socket=Socket},
+		TimerRef, Messages) ->
 	receive
 		{OK, Socket, _} when OK =:= element(1, Messages) ->
 			terminate_linger_loop(State, TimerRef, Messages);
@@ -1596,6 +1600,9 @@ terminate_linger_loop(State=#state{socket=Socket}, TimerRef, Messages) ->
 			terminate_linger_timeout(State, Messages);
 		{timeout, TimerRef, {send_timeout, Deadline}} ->
 			terminate_send_timeout(State, Messages, Deadline);
+		{system, From, Request} ->
+			sys:handle_system_msg(Request, From, Parent, ?MODULE, [],
+				{linger, State, TimerRef, Messages});
 		_ ->
 			terminate_linger_loop(State, TimerRef, Messages)
 	end.
@@ -1766,18 +1773,28 @@ terminate_stream_handler(#state{opts=Opts}, StreamID, Reason, StreamState) ->
 
 %% System callbacks.
 
--spec system_continue(_, _, {#state{}, binary()}) -> no_return().
+-spec system_continue(_, _, {#state{}, binary()} | linger_misc()) -> ok.
 
+system_continue(_, _, {linger, State, TimerRef, Messages}) ->
+	terminate_linger_loop(State, TimerRef, Messages);
 system_continue(_, _, {State, Buffer}) ->
 	before_loop(State, Buffer).
 
--spec system_terminate(any(), _, _, {#state{}, binary()}) -> no_return().
+-spec system_terminate(any(), _, _, {#state{}, binary()} | linger_misc()) -> no_return().
 
+%% We are already closing the connection. We stop immediately instead
+%% of waiting for the rest of the linger timeout and for queued data
+%% to be sent, so that we exit with the reason given to sys:terminate/2,3.
+%% The socket is reset because {linger, {true, 0}} is set.
+system_terminate(Reason0, _, _, {linger, _, _, _}) ->
+	Reason = {stop, {exit, Reason0}, 'sys:terminate/2,3 was called.'},
+	exit({shutdown, Reason});
 system_terminate(Reason0, _, _, {State, Buffer}) ->
 	Reason = {stop, {exit, Reason0}, 'sys:terminate/2,3 was called.'},
 	before_loop(initiate_closing(State, Reason), Buffer).
 
--spec system_code_change(Misc, _, _, _) -> {ok, Misc} when Misc::{#state{}, binary()}.
+-spec system_code_change(Misc, _, _, _) -> {ok, Misc}
+	when Misc::{#state{}, binary()} | linger_misc().
 
 system_code_change(Misc, _, _, _) ->
 	{ok, Misc}.
