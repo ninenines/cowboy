@@ -58,6 +58,17 @@ init_per_group(Name, Config)
 end_per_group(Name, _) ->
 	cowboy:stop_listener(Name).
 
+init_per_testcase(Name, Config) when
+		Name =:= websocket_data_delivery_n;
+		Name =:= websocket_data_delivery_n_passive;
+		Name =:= websocket_data_delivery_n_conn_window ->
+	case config(ref, Config) of
+		h2_relay -> Config;
+		_ -> {skip, "HTTP/2 relay only."}
+	end;
+init_per_testcase(_, Config) ->
+	Config.
+
 %% Dispatch configuration.
 
 init_dispatch(Name) ->
@@ -72,6 +83,8 @@ init_dispatch(Name) ->
 		{"/info", ws_info_commands_h, InitialState},
 		{"/trap_exit", ws_init_h, InitialState},
 		{"/active", ws_active_commands_h, InitialState},
+		{"/delivery_n/:n", ws_delivery_n_h, InitialState},
+		{"/delivery_n/:n/:mode", ws_delivery_n_h, InitialState},
 		{"/deflate", ws_deflate_commands_h, InitialState},
 		{"/set_options", ws_set_options_commands_h, InitialState},
 		{"/shutdown_reason", ws_shutdown_reason_commands_h, InitialState},
@@ -282,6 +295,82 @@ websocket_active_false(Config) ->
 	{ok, {binary, _}} = receive_ws(ConnPid, StreamRef),
 	{ok, {text, <<"Not received until the handler enables active again.">>}}
 		= receive_ws(ConnPid, StreamRef),
+	gun:close(ConnPid).
+
+websocket_data_delivery_n(Config) ->
+	doc("HTTP/2 relay keeps delivering after data_delivery_n acknowledgements."),
+	%% N=1 acknowledges every DATA frame. Ten 10000-byte
+	%% messages exceed the initial 65535 window, so they
+	%% only all come back when that acknowledgement
+	%% replenishes the stream window.
+	{ok, ConnPid, StreamRef} = gun_open_ws(Config, "/delivery_n/1", []),
+	Frame = binary:copy(<<"x">>, 10000),
+	_ = [gun:ws_send(ConnPid, StreamRef, {text, Frame})
+		|| _ <- lists:seq(1, 10)],
+	_ = [{ok, {text, Frame}} = receive_ws(ConnPid, StreamRef)
+		|| _ <- lists:seq(1, 10)],
+	gun:close(ConnPid).
+
+websocket_data_delivery_n_passive(Config) ->
+	doc("Frames already in the window are delivered while active is false. "
+		"Active resumes the rest."),
+	{ok, ConnPid, StreamRef} = gun_open_ws(Config, "/delivery_n/1/passive", []),
+	{ok, {text, PidBin}} = receive_ws(ConnPid, StreamRef),
+	WsPid = list_to_pid(binary_to_list(PidBin)),
+	gun:ws_send(ConnPid, StreamRef, {text, <<"one">>}),
+	{ok, {text, <<"one">>}} = receive_ws(ConnPid, StreamRef),
+	%% Ten 10000-byte messages do not fit in the initial window.
+	%% The ones that do are delivered while passive. Active
+	%% applies the stored acknowledgement and the rest arrive.
+	Frame = binary:copy(<<"x">>, 10000),
+	_ = [gun:ws_send(ConnPid, StreamRef, {text, Frame})
+		|| _ <- lists:seq(1, 10)],
+	Got = do_receive_ws_while(ConnPid, StreamRef, Frame, 0),
+	true = (Got > 0) andalso (Got < 10),
+	WsPid ! go_active,
+	_ = [{ok, {text, Frame}} = receive_ws(ConnPid, StreamRef)
+		|| _ <- lists:seq(1, 10 - Got)],
+	gun:close(ConnPid).
+
+do_receive_ws_while(ConnPid, StreamRef, Frame, N) ->
+	case receive_ws(ConnPid, StreamRef) of
+		{ok, {text, Frame}} ->
+			do_receive_ws_while(ConnPid, StreamRef, Frame, N + 1);
+		{error, timeout} ->
+			N
+	end.
+
+websocket_data_delivery_n_conn_window(Config) ->
+	doc("Pausing one relay stream does not stop another stream."),
+	ConnPid = gun_open(Config, #{http2_opts => #{notify_settings_changed => true}}),
+	do_await_enable_connect_protocol(config(protocol, Config), ConnPid),
+	Paused = gun:ws_upgrade(ConnPid, "/delivery_n/1/hold", []),
+	receive
+		{gun_upgrade, ConnPid, Paused, [<<"websocket">>], _} ->
+			ok
+	end,
+	gun:ws_send(ConnPid, Paused, {binary, term_to_binary({self(), go})}),
+	HoldPid = receive
+		{holding, Pid} ->
+			Pid
+	end,
+	%% The paused stream stops at its initial window. Thirty
+	%% 10000-byte messages exceed the connection window
+	%% that pause restores, so the other stream must
+	%% replenish its own window and the connection window.
+	Other = gun:ws_upgrade(ConnPid, "/delivery_n/100", []),
+	receive
+		{gun_upgrade, ConnPid, Other, [<<"websocket">>], _} ->
+			ok
+	end,
+	Frame = binary:copy(<<"x">>, 10000),
+	_ = [gun:ws_send(ConnPid, Paused, {text, Frame})
+		|| _ <- lists:seq(1, 30)],
+	_ = [gun:ws_send(ConnPid, Other, {text, Frame})
+		|| _ <- lists:seq(1, 30)],
+	_ = [{ok, {text, Frame}} = receive_ws(ConnPid, Other)
+		|| _ <- lists:seq(1, 30)],
+	HoldPid ! release,
 	gun:close(ConnPid).
 
 websocket_deflate_false(Config) ->
