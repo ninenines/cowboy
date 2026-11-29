@@ -32,8 +32,7 @@
 -include_lib("stdlib/include/assert.hrl").
 
 all() ->
-	%% @todo Add the socket_backend group once on Ranch 2.5 (inet_backend first).
-	[{group, clear_no_parallel}, {group, clear}].
+	[{group, clear_no_parallel}, {group, clear}, {group, socket_backend}].
 
 groups() ->
 	NoParallel = [graceful_shutdown_listener, linger_timeout_stop_listener,

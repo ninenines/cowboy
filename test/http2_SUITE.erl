@@ -23,8 +23,7 @@
 -import(cowboy_test, [wait_for_linger_loop/1]).
 
 all() ->
-	%% @todo Add the socket_backend group once on Ranch 2.5 (inet_backend first).
-	[{group, clear_no_parallel}, {group, clear}].
+	[{group, clear_no_parallel}, {group, clear}, {group, socket_backend}].
 
 groups() ->
 	NoParallel = [linger_timeout_stop_listener, linger_timeout_stop_listener_queued_data],
