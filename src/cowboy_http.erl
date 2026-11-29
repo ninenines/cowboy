@@ -546,15 +546,32 @@ parse_request(Buffer, State=#state{opts=Opts, in_streamid=InStreamID}, EmptyLine
 			end
 	end.
 
-match_eol(<< $\r, $\n, _/bits >>, N) ->
+%% We look for CR or LF 7 bytes at a time using the SWAR technique.
+%% We use 7 bytes to stay within small integer range on 64-bit
+%% systems. When a word contains CR or LF we switch to scanning
+%% byte by byte to find which one it is and where.
+-define(EOL_LO, 16#01010101010101).
+-define(EOL_HI, 16#80808080808080).
+-define(EOL_LF, 16#0A0A0A0A0A0A0A).
+-define(EOL_CR, 16#0D0D0D0D0D0D0D).
+
+match_eol(<< W:56, Rest/bits >>, N)
+		when (((((W bxor ?EOL_LF) - ?EOL_LO) band bnot (W bxor ?EOL_LF))
+			bor (((W bxor ?EOL_CR) - ?EOL_LO) band bnot (W bxor ?EOL_CR)))
+			band ?EOL_HI) =:= 0 ->
+	match_eol(Rest, N + 7);
+match_eol(Buffer, N) ->
+	match_eol_byte(Buffer, N).
+
+match_eol_byte(<< $\r, $\n, _/bits >>, N) ->
 	N;
-match_eol(<< $\r, _, _/bits >>, _) ->
+match_eol_byte(<< $\r, _, _/bits >>, _) ->
 	error;
-match_eol(<< $\n, _/bits >>, _) ->
+match_eol_byte(<< $\n, _/bits >>, _) ->
 	error;
-match_eol(<< _, Rest/bits >>, N) ->
-	match_eol(Rest, N + 1);
-match_eol(_, _) ->
+match_eol_byte(<< _, Rest/bits >>, N) ->
+	match_eol_byte(Rest, N + 1);
+match_eol_byte(_, _) ->
 	nomatch.
 
 parse_method(_, State, _, 0) ->
