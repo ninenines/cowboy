@@ -754,8 +754,8 @@ parse_hd_before_value(Buffer, State=#state{opts=Opts, in_state=PS}, H, Num, N) -
 			error_terminate(400, State#state{in_state=PS#ps_header{headers=H, num_headers=Num}},
 				{connection_error, protocol_error,
 					'Header lines must use the CRLF line terminator. (RFC7230 3.2, RFC7230 3.5)'});
-		_ ->
-			parse_hd_value(Buffer, State, H, Num, N, <<>>)
+		Len ->
+			parse_hd_value(Buffer, State, H, Num, N, Len)
 	end.
 
 max_header_value_length(<<"authorization">>, #{max_authorization_header_value_length := Max}) ->
@@ -772,21 +772,59 @@ max_header_value_length(_, #{max_header_value_length := Max}) ->
 max_header_value_length(_, _) ->
 	4096.
 
-parse_hd_value(<< $\r, $\n, Rest/bits >>, S, Headers0, Num, Name, SoFar) ->
-	Value = clean_value_ws_end(SoFar, byte_size(SoFar) - 1),
-	Headers = case maps:get(Name, Headers0, undefined) of
-		undefined -> Headers0#{Name => Value};
-		%% The cookie header does not use proper HTTP header lists.
-		Value0 when Name =:= <<"cookie">> -> Headers0#{Name => << Value0/binary, "; ", Value/binary >>};
-		Value0 -> Headers0#{Name => << Value0/binary, ", ", Value/binary >>}
-	end,
-	parse_header(Rest, S, Headers, Num + 1);
-parse_hd_value(<< C, Rest/bits >>, S, H, Num, N, SoFar) when ?IS_VCHAR_OBS(C) ->
-	parse_hd_value(Rest, S, H, Num, N, << SoFar/binary, C >>);
-parse_hd_value(<< _, _/bits >>, S=#state{in_state=PS}, H, Num, _, _) ->
-	error_terminate(400, S#state{in_state=PS#ps_header{headers=H, num_headers=Num}},
-		{connection_error, protocol_error,
-			'An invalid header value was detected. (RFC9110 5.5)'}).
+%% The value was already delimited by match_eol/2. We validate
+%% its characters in place and then take it from the buffer.
+parse_hd_value(Buffer, S=#state{in_state=PS}, Headers0, Num, Name, Len) ->
+	<< Value0:Len/binary, $\r, $\n, Rest/bits >> = Buffer,
+	case is_hd_value(Value0) of
+		true ->
+			Value = maybe_copy(clean_value_ws_end(Value0, Len - 1)),
+			Headers = case maps:get(Name, Headers0, undefined) of
+				undefined -> Headers0#{Name => Value};
+				%% The cookie header does not use proper HTTP header lists.
+				Value1 when Name =:= <<"cookie">> -> Headers0#{Name => << Value1/binary, "; ", Value/binary >>};
+				Value1 -> Headers0#{Name => << Value1/binary, ", ", Value/binary >>}
+			end,
+			parse_header(Rest, S, Headers, Num + 1);
+		false ->
+			error_terminate(400, S#state{in_state=PS#ps_header{headers=Headers0, num_headers=Num}},
+				{connection_error, protocol_error,
+					'An invalid header value was detected. (RFC9110 5.5)'})
+	end.
+
+%% Skip seven bytes when none of them is lower than 0x20 or
+%% equal to 0x7F. Seven is the widest load that stays a small
+%% integer. Otherwise check byte by byte. Only an HTAB is allowed
+%% among those bytes, so we go back to words after one.
+-define(HD_LO, 16#01010101010101).
+-define(HD_HI, 16#80808080808080).
+-define(HD_SP, 16#20202020202020).
+-define(HD_DEL, 16#7F7F7F7F7F7F7F).
+
+is_hd_value(<< W:56, Rest/bits >>)
+		when (((W - ?HD_SP) band bnot W)
+			bor (((W bxor ?HD_DEL) - ?HD_LO) band bnot (W bxor ?HD_DEL)))
+			band ?HD_HI =:= 0 ->
+	is_hd_value(Rest);
+is_hd_value(Bin) ->
+	is_hd_value_byte(Bin).
+
+is_hd_value_byte(<< $\t, Rest/bits >>) ->
+	is_hd_value(Rest);
+is_hd_value_byte(<< C, Rest/bits >>) when ?IS_VCHAR_OBS(C) ->
+	is_hd_value_byte(Rest);
+is_hd_value_byte(<<>>) ->
+	true;
+is_hd_value_byte(_) ->
+	false.
+
+%% Values taken from the buffer must not keep it alive after
+%% parsing. The VM already copies matched binaries of 64 bytes
+%% or less into heap binaries; larger ones are copied here.
+maybe_copy(Bin) when byte_size(Bin) =< 64 ->
+	Bin;
+maybe_copy(Bin) ->
+	binary:copy(Bin).
 
 clean_value_ws_end(_, -1) ->
 	<<>>;
