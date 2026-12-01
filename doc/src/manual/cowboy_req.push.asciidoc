@@ -35,7 +35,8 @@ to be given as lowercase to function properly.
 
 Note that the headers must be the headers the client is expected
 to send if it were to perform the request. They are therefore
-request headers, and not response headers.
+request headers, and not response headers. They must not
+contain a host header. Use the host option instead.
 
 By default, Cowboy will use the GET method, an empty query string,
 and take the scheme, host and port directly from the current

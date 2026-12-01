@@ -4148,6 +4148,20 @@ accept_host_header_same_as_pseudo_header_authority(Config) ->
 	{_, <<"200">>} = lists:keyfind(<<":status">>, 1, RespHeaders),
 	ok.
 
+reject_push_host_header(Config) ->
+	doc("A push that contains a host header resets the stream."),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/resp/push/host">>}
+	]),
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, HeadersBlock)),
+	%% internal_error. A PUSH_PROMISE or a response fails the match.
+	{ok, <<4:24, 3:8, _:8, 1:32, 2:32>>} = gen_tcp:recv(Socket, 13, 6000),
+	ok.
+
 reject_host_header_different_than_pseudo_header_authority(Config) ->
 	doc("A request with both an authority and host component "
 		"that are not equal must be rejected with a PROTOCOL_ERROR "

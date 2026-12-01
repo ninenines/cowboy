@@ -486,13 +486,8 @@ headers_frame(State, Stream, IsFin, Headers,
 headers_frame(State, Stream, IsFin, Headers, PseudoHeaders=#{authority := Authority}, BodyLen) ->
 	headers_frame_parse_host(State, Stream, IsFin, Headers, PseudoHeaders, BodyLen, Authority);
 headers_frame(State, Stream, IsFin, Headers, PseudoHeaders, BodyLen) ->
-	case lists:keyfind(<<"host">>, 1, Headers) of
-		{_, Authority} ->
-			headers_frame_parse_host(State, Stream, IsFin, Headers, PseudoHeaders, BodyLen, Authority);
-		_ ->
-			reset_stream(State, Stream, {stream_error, h3_message_error,
-				'Requests translated from HTTP/1.1 must include a host header. (RFC7540 8.1.2.3, RFC7230 5.4)'})
-	end.
+	{<<"host">>, Authority} = lists:keyfind(<<"host">>, 1, Headers),
+	headers_frame_parse_host(State, Stream, IsFin, Headers, PseudoHeaders, BodyLen, Authority).
 
 headers_frame_parse_host(State=#state{ref=Ref, peer=Peer, sock=Sock, cert=Cert},
 		Stream=#stream{id=StreamID}, IsFin, Headers,
