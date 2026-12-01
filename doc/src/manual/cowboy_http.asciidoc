@@ -26,7 +26,7 @@ opts() :: #{
     http10_keepalive           => boolean(),
     idle_timeout               => timeout(),
     inactivity_timeout         => timeout(),
-    initial_stream_flow_size   => non_neg_integer(),
+    initial_stream_flow_size   => pos_integer(),
     invalid_response_headers   => error_terminate | ignore,
     linger_timeout             => timeout(),
     logger                     => module(),
@@ -226,6 +226,7 @@ Ordered list of stream handlers that will handle all stream events.
 
 == Changelog
 
+* *2.22*: The `initial_stream_flow_size` option type was corrected from `non_neg_integer()` to `pos_integer()`.
 * *2.17*: The `max_authority_length` option was added.
 * *2.16*: The `invalid_response_headers` option was added.
 * *2.15*: The `max_authorization_header_value_length` and `max_cookie_header_value_length` options were added.

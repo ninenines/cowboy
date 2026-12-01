@@ -38,7 +38,7 @@
 	http10_keepalive => boolean(),
 	idle_timeout => timeout(),
 	inactivity_timeout => timeout(),
-	initial_stream_flow_size => non_neg_integer(),
+	initial_stream_flow_size => pos_integer(),
 	invalid_response_headers => error_terminate | ignore,
 	linger_timeout => timeout(),
 	logger => module(),
