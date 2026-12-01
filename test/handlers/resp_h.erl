@@ -477,6 +477,9 @@ do(<<"push">>, Req, Opts) ->
 		<<"qs">> ->
 			cowboy_req:push("/static/style.css", #{<<"accept">> => <<"text/css">>}, Req,
 				#{qs => <<"server=cowboy&version=2.0">>});
+		<<"host">> ->
+			cowboy_req:push("/static/style.css",
+				#{<<"host">> => <<"other.example">>}, Req);
 		<<"after_reply">> ->
 			ct_helper:ignore(cowboy_req, push, 4),
 			Req1 = cowboy_req:reply(200, Req),

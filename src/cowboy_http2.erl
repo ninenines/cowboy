@@ -577,29 +577,10 @@ headers_frame(State, StreamID, IsFin, Headers,
 	early_error(State, StreamID, IsFin, Headers, PseudoHeaders, 501,
 		'The TRACE method is currently not implemented. (RFC7231 4.3.8)');
 headers_frame(State, StreamID, IsFin, Headers, PseudoHeaders=#{authority := Authority}, BodyLen) ->
-	case [Value || {<<"host">>, Value} <- Headers] of
-		[] ->
-			headers_frame_parse_host(State, StreamID, IsFin, Headers, PseudoHeaders, BodyLen, Authority);
-		[Authority] ->
-			headers_frame_parse_host(State, StreamID, IsFin, Headers, PseudoHeaders, BodyLen, Authority);
-		[_] ->
-			reset_stream(State, StreamID, {stream_error, protocol_error,
-				'The host header is different than the :authority pseudo-header. (RFC9113 8.3.1)'});
-		_ ->
-			reset_stream(State, StreamID, {stream_error, protocol_error,
-				'A request must not contain more than one host header. (RFC9110 5.3)'})
-	end;
+	headers_frame_parse_host(State, StreamID, IsFin, Headers, PseudoHeaders, BodyLen, Authority);
 headers_frame(State, StreamID, IsFin, Headers, PseudoHeaders, BodyLen) ->
-	case [Value || {<<"host">>, Value} <- Headers] of
-		[Authority] ->
-			headers_frame_parse_host(State, StreamID, IsFin, Headers, PseudoHeaders, BodyLen, Authority);
-		[] ->
-			reset_stream(State, StreamID, {stream_error, protocol_error,
-				'Requests translated from HTTP/1.1 must include a host header. (RFC7540 8.1.2.3, RFC7230 5.4)'});
-		_ ->
-			reset_stream(State, StreamID, {stream_error, protocol_error,
-				'A request must not contain more than one host header. (RFC9110 5.3)'})
-	end.
+	{<<"host">>, Authority} = lists:keyfind(<<"host">>, 1, Headers),
+	headers_frame_parse_host(State, StreamID, IsFin, Headers, PseudoHeaders, BodyLen, Authority).
 
 headers_frame_parse_host(State=#state{opts=Opts}, StreamID, IsFin, Headers, PseudoHeaders, BodyLen, Authority) ->
 	case byte_size(Authority) > maps:get(max_authority_length, Opts, 255) of
@@ -937,7 +918,7 @@ commands(State0=#state{streams=Streams}, StreamID, [{trailers, Trailers}|Tail]) 
 %% in the closing http2_status.
 commands(State0=#state{socket=Socket, transport=Transport, http2_machine=HTTP2Machine0},
 		StreamID, [{push, Method, Scheme, Host, Port, Path, Qs, Headers0}|Tail]) ->
-	case maybe_invalid_response_headers(Headers0, State0) of
+	case maybe_invalid_push_headers(Headers0, State0) of
 		error_terminate ->
 			reset_stream(State0, StreamID,
 				{internal_error, invalid_response_header,
@@ -1246,6 +1227,12 @@ headers_to_list(Headers0=#{<<"set-cookie">> := SetCookies}) ->
 	Headers ++ [{<<"set-cookie">>, Value} || Value <- SetCookies];
 headers_to_list(Headers) ->
 	maps:to_list(Headers).
+
+%% The push command already carries the host that becomes :authority.
+maybe_invalid_push_headers(#{<<"host">> := _}, _) ->
+	error_terminate;
+maybe_invalid_push_headers(Headers, State) ->
+	maybe_invalid_response_headers(Headers, State).
 
 maybe_invalid_response_headers(Headers, #state{opts=Opts}) ->
 	case maps:get(invalid_response_headers, Opts, error_terminate) of
