@@ -163,10 +163,6 @@
 	%% Current HTTP/1.1 stream.
 	stream = undefined :: undefined | stream(),
 
-	%% Whether the parent process or sys:terminate/2,3
-	%% asked the connection process to stop.
-	stop_requested = false :: boolean(),
-
 	%% Children processes created by streams.
 	children = cowboy_children:init() :: cowboy_children:children()
 }).
@@ -298,10 +294,9 @@ loop(State=#state{parent=Parent, socket=Socket, transport=Transport, opts=Opts,
 		%% System messages.
 		{'EXIT', Parent, shutdown} ->
 			Reason = {stop, {exit, shutdown}, 'Parent process requested shutdown.'},
-			before_loop(initiate_closing(State#state{stop_requested=true}, Reason));
+			before_loop(initiate_closing(State, Reason));
 		{'EXIT', Parent, Reason} ->
-			terminate(State#state{stop_requested=true},
-				{stop, {exit, Reason}, 'Parent process terminated.'});
+			terminate(State, {stop, {exit, Reason}, 'Parent process terminated.'});
 		{system, From, Request} ->
 			sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
 		%% Messages pertaining to a stream.
@@ -1831,8 +1826,7 @@ terminate_linger_before_loop(State, Timer, Messages) ->
 			ok
 	end.
 
-terminate_linger_loop(State=#state{parent=Parent, socket=Socket},
-		Timer={_, TimerRef}, Messages) ->
+terminate_linger_loop(State=#state{socket=Socket}, Timer={_, TimerRef}, Messages) ->
 	receive
 		{OK, Socket, _} when OK =:= element(1, Messages) ->
 			terminate_linger_loop(State, Timer, Messages);
@@ -1846,17 +1840,6 @@ terminate_linger_loop(State=#state{parent=Parent, socket=Socket},
 			terminate_linger_timeout(State, Messages);
 		{timeout, TimerRef, {send_timeout, Deadline}} ->
 			terminate_linger_flush(State, Messages, Deadline);
-		%% When the listener or the node shuts down we stop waiting
-		%% for queued data to be sent, as we would have done had
-		%% the 'EXIT' message been received before the linger loop.
-		{'EXIT', Parent, _} ->
-			case Timer of
-				{linger, _} ->
-					terminate_linger_loop(State#state{stop_requested=true},
-						Timer, Messages);
-				{send_timeout, _} ->
-					terminate_linger_stop(State, Messages)
-			end;
 		{system, From, Request} ->
 			sys:handle_system_msg(Request, From, Parent, ?MODULE, [],
 				{linger, State, Timer, Messages});
@@ -1900,15 +1883,11 @@ terminate_linger_loop(State=#state{parent=Parent, socket=Socket},
 %% the rest of the data after the process exits, within its own
 %% limits. See the security checklist.
 %%
-%% When the listener or the node shuts down or when sys:terminate/2,3
-%% was called we do not wait for queued data to be sent. Otherwise the
-%% connection process may be killed before it closes the socket
-%% gracefully. When this happens before the linger timeout triggers
-%% we stop when it triggers. When this happens while we wait for
-%% the queue to be empty we stop immediately. In both cases the
-%% connection is only closed gracefully if the queue is already empty.
-terminate_linger_timeout(State=#state{stop_requested=true}, Messages) ->
-	terminate_linger_stop(State, Messages);
+%% We keep doing this when the listener or the node shuts down,
+%% so that as much data as possible gets sent. The connection
+%% process may then be killed once the Ranch shutdown timeout
+%% expires, before it closes the socket gracefully, and the
+%% connection gets reset.
 terminate_linger_timeout(State=#state{socket=Socket, transport=Transport}, Messages) ->
 	case Transport:getopts(Socket, [send_timeout]) of
 		{ok, [{send_timeout, infinity}]} ->
@@ -1919,10 +1898,6 @@ terminate_linger_timeout(State=#state{socket=Socket, transport=Transport}, Messa
 		_ ->
 			ok
 	end.
-
-%% We check the queue one last time using a deadline already reached.
-terminate_linger_stop(State, Messages) ->
-	terminate_linger_flush(State, Messages, erlang:monotonic_time(millisecond)).
 
 terminate_linger_flush(State=#state{socket=Socket, transport=Transport},
 		Messages, Deadline) ->
@@ -1972,7 +1947,7 @@ system_terminate(Reason0, _, _, {linger, _, _, _}) ->
 	exit({shutdown, Reason});
 system_terminate(Reason0, _, _, State) ->
 	Reason = {stop, {exit, Reason0}, 'sys:terminate/2,3 was called.'},
-	before_loop(initiate_closing(State#state{stop_requested=true}, Reason)).
+	before_loop(initiate_closing(State, Reason)).
 
 -spec system_code_change(Misc, _, _, _) -> {ok, Misc}
 	when Misc::#state{} | linger_misc().

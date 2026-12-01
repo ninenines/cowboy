@@ -847,11 +847,14 @@ linger_timeout_slow_client(Config) ->
 	end.
 
 linger_timeout_stop_listener(Config) ->
-	doc("The connection process must stop waiting for queued data to be "
-		"sent when the listener is stopped during the linger loop."),
+	doc("The connection process must keep waiting for queued data to be "
+		"sent when the listener is stopped during the linger loop, until "
+		"it gets killed once the Ranch shutdown timeout expires."),
 	%% The high watermark allows queueing the whole response without blocking.
-	{ok, _} = cowboy:start_clear(?FUNCTION_NAME,
-			[{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}], #{
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, #{
+		socket_opts => [{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}],
+		shutdown => 1000
+	}, #{
 		env => #{dispatch => init_dispatch(Config)},
 		linger_timeout => 100
 	}),
@@ -873,19 +876,23 @@ linger_timeout_stop_listener(Config) ->
 		cow_http2:goaway(1, no_error, <<>>)
 	]),
 	ok = wait_for_linger_loop(ConnPid),
-	%% The client does not read. The connection process would otherwise
-	%% wait for the data to be sent until the Ranch shutdown timeout.
+	%% The client does not read. The connection process waits for the
+	%% data to be sent until the Ranch shutdown timeout expires, well
+	%% before the default send_timeout.
 	{Time, ok} = timer:tc(cowboy, stop_listener, [?FUNCTION_NAME]),
-	true = Time < 1000000.
+	true = Time >= 1000000,
+	true = Time < 5000000.
 
 linger_timeout_stop_listener_queued_data(Config) ->
 	doc("When the listener is stopped, data still queued for sending must "
-		"reach clients that read it within the linger timeout, without "
-		"waiting past the linger timeout for clients that do not, "
-		"including when the response is still being sent."),
+		"reach clients that read it, without waiting past the Ranch shutdown "
+		"timeout for clients that do not, including when the response is "
+		"still being sent."),
 	%% The high watermark allows queueing the whole response without blocking.
-	{ok, _} = cowboy:start_clear(?FUNCTION_NAME,
-			[{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}], #{
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, #{
+		socket_opts => [{port, 0}, {sndbuf, 4096}, {high_watermark, 64000000}],
+		shutdown => 3000
+	}, #{
 		env => #{dispatch => init_dispatch(Config)},
 		goaway_initial_timeout => 100,
 		linger_timeout => 1500
@@ -941,11 +948,13 @@ linger_timeout_stop_listener_queued_data(Config) ->
 	4000000 = DataSize(Recv(<<>>), 0),
 	%% The linger timeout still applies to the slow client's connection.
 	ok = wait_for_linger_loop(SlowPid),
-	%% The data queued for the slow client is discarded once the linger
-	%% timeout expires. The connection process would otherwise wait
-	%% for it to be sent until the Ranch shutdown timeout.
+	%% The connection process waits for the data queued for the slow
+	%% client to be sent until it gets killed once the Ranch shutdown
+	%% timeout expires, well before the default send_timeout.
 	receive
-		{stop_listener, {Time, ok}} -> true = Time < 4000000
+		{stop_listener, {Time, ok}} ->
+			true = Time >= 3000000,
+			true = Time < 7000000
 	after 10000 ->
 		error(timeout)
 	end.
@@ -1004,11 +1013,12 @@ linger_timeout_system_message(Config) ->
 	end.
 
 linger_timeout_system_terminate_queued_data(Config) ->
-	doc("When sys:terminate/2 is called, the connection process must not "
-		"wait past the linger timeout for queued data to be sent."),
+	doc("When sys:terminate/2 is called before the linger loop, the "
+		"connection process must still wait for queued data to be sent "
+		"up to send_timeout after the linger timeout expired."),
 	%% The high watermark allows queueing the whole response without blocking.
 	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}, {sndbuf, 4096},
-			{high_watermark, 64000000}, {send_timeout, 10000}], #{
+			{high_watermark, 64000000}, {send_timeout, 2000}], #{
 		env => #{dispatch => init_dispatch(Config)},
 		linger_timeout => 100
 	}),
@@ -1032,12 +1042,19 @@ linger_timeout_system_terminate_queued_data(Config) ->
 		{ok, _} = gen_tcp:recv(Socket, Len, 1000),
 		MRef = monitor(process, ConnPid),
 		%% The response is still being sent and the client does not read.
-		%% The connection process would otherwise wait for the data to be
-		%% sent until the send timeout after the linger timeout expired.
 		ok = sys:terminate(ConnPid, shutdown),
+		ok = wait_for_linger_loop(ConnPid),
+		%% The connection process keeps waiting for the data to be sent
+		%% after the linger timeout expired.
+		receive
+			{'DOWN', MRef, process, ConnPid, _} -> error(down)
+		after 1000 ->
+			ok
+		end,
+		%% It gives up about send_timeout after the linger timeout expired.
 		receive
 			{'DOWN', MRef, process, ConnPid, _} -> ok
-		after 4000 ->
+		after 3000 ->
 			error(timeout)
 		end
 	after
