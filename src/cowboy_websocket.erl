@@ -542,13 +542,13 @@ parse_header(State=#state{opts=Opts, frag_state=FragState, extensions=Extensions
 			websocket_close(State, HandlerState, {error, badframe})
 	end.
 
-parse_payload(State=#state{opts=Opts, frag_state=FragState, utf8_state=Incomplete, extensions=Extensions},
+parse_payload(State=#state{opts=Opts, frag_state=FragState, frag_buffer=SoFar, utf8_state=Incomplete, extensions=Extensions},
 		HandlerState, ParseState=#ps_payload{
 			type=Type, len=Len, mask_key=MaskKey, rsv=Rsv,
 			payload=Payload0, unmasked_len=UnmaskedLen}, Data) ->
 	MaxFrameSize = case maps:get(max_frame_size, Opts, ?MAX_FRAME_SIZE_DEFAULT) of
 		infinity -> infinity;
-		MaxFrameSize0 -> MaxFrameSize0 - byte_size(Payload0)
+		MaxFrameSize0 -> max(0, MaxFrameSize0 - byte_size(SoFar) - byte_size(Payload0))
 	end,
 	case cow_ws:parse_payload(Data, MaskKey, Incomplete, UnmaskedLen,
 			Type, Len, FragState, Extensions#{max_inflate_size => MaxFrameSize}, Rsv) of

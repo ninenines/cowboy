@@ -263,6 +263,37 @@ ws_deflate_max_frame_size_chunked_close(Config) ->
 	{error, closed} = gen_tcp:recv(Socket, 0, 6000),
 	ok.
 
+ws_deflate_fragment_inflate_close(Config) ->
+	doc("Server closes when a compressed continuation inflates past "
+		"the bytes already accepted for this message."),
+	%% max_frame_size is set to 100 bytes in ws_max_frame_size_deflate.
+	{ok, Socket, Headers} = do_handshake("/ws_max_frame_size_deflate",
+		"Sec-WebSocket-Extensions: permessage-deflate\r\n", Config),
+	{_, "permessage-deflate"} = lists:keyfind("sec-websocket-extensions", 1, Headers),
+	Mask = 16#11223344,
+	Z = zlib:open(),
+	zlib:deflateInit(Z, best_compression, deflated, -15, 8, default),
+	%% The first fragment inflates to exactly max_frame_size. The
+	%% continuation inflates to 50 bytes more, but its header claims
+	%% one extra byte that is never sent, so the frame is incomplete.
+	Chunk1 = iolist_to_binary(zlib:deflate(Z, <<0:800>>, sync)),
+	Chunk2 = iolist_to_binary(zlib:deflate(Z, <<0:400>>, sync)),
+	Masked1 = do_mask(Chunk1, Mask, <<>>),
+	Masked2 = do_mask(Chunk2, Mask, <<>>),
+	Len1 = byte_size(Masked1),
+	Len2 = byte_size(Masked2) + 1,
+	true = Len1 < 126,
+	true = Len2 < 126,
+	ok = gen_tcp:send(Socket, << 0:1, 1:1, 0:2, 2:4, 1:1, Len1:7,
+		Mask:32, Masked1/binary >>),
+	%% 100 bytes inflated so far: exactly at the limit.
+	{error, timeout} = gen_tcp:recv(Socket, 0, 200),
+	ok = gen_tcp:send(Socket, << 0:1, 0:3, 0:4, 1:1, Len2:7,
+		Mask:32, Masked2/binary >>),
+	{ok, << 1:1, 0:3, 8:4, 0:1, 2:7, 1009:16 >>} = gen_tcp:recv(Socket, 0, 6000),
+	{error, closed} = gen_tcp:recv(Socket, 0, 6000),
+	ok.
+
 ws_deflate_opts_client_context_takeover(Config) ->
 	doc("Handler is configured with client context takeover enabled."),
 	{ok, _, Headers1} = do_handshake("/ws_deflate_opts?client_context_takeover",
