@@ -987,7 +987,6 @@ stream_body(Data, IsFin, Req=#{has_sent_resp := headers})
 		when not is_tuple(Data) ->
 	stream_body({data, self(), IsFin, Data}, Req).
 
-%% @todo Do we need a timeout?
 stream_body(Msg, Req=#{pid := Pid}) ->
 	cast(Msg, Req),
 	receive {data_ack, Pid} -> ok end.
