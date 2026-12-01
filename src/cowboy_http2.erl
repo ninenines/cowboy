@@ -1577,16 +1577,16 @@ terminate_linger(State=#state{socket=Socket, transport=Transport, opts=Opts}) ->
 				0 ->
 					ok;
 				infinity ->
-					terminate_linger_before_loop(State, {linger, undefined}, Transport:messages());
+					terminate_linger_before_loop(State, undefined, Transport:messages());
 				Timeout ->
 					TimerRef = erlang:start_timer(Timeout, self(), linger_timeout),
-					terminate_linger_before_loop(State, {linger, TimerRef}, Transport:messages())
+					terminate_linger_before_loop(State, TimerRef, Transport:messages())
 			end;
 		{error, _} ->
 			ok
 	end.
 
-terminate_linger_before_loop(State, Timer, Messages) ->
+terminate_linger_before_loop(State, TimerRef, Messages) ->
 	%% We may already be in active mode when we do this
 	%% but it's OK because we are shutting down anyway.
 	%%
@@ -1594,22 +1594,22 @@ terminate_linger_before_loop(State, Timer, Messages) ->
 	%% when an error occurs.
 	case setopts_active(State) of
 		ok ->
-			terminate_linger_loop(State, Timer, Messages);
+			terminate_linger_loop(State, TimerRef, Messages);
 		{error, _} ->
 			ok
 	end.
 
 terminate_linger_loop(State=#state{parent=Parent, socket=Socket},
-		Timer={_, TimerRef}, Messages) ->
+		TimerRef, Messages) ->
 	receive
 		{OK, Socket, _} when OK =:= element(1, Messages) ->
-			terminate_linger_loop(State, Timer, Messages);
+			terminate_linger_loop(State, TimerRef, Messages);
 		{Closed, Socket} when Closed =:= element(2, Messages) ->
 			ok;
 		{Error, Socket, _} when Error =:= element(3, Messages) ->
 			ok;
 		{Passive, Socket} when Passive =:= tcp_passive; Passive =:= ssl_passive ->
-			terminate_linger_before_loop(State, Timer, Messages);
+			terminate_linger_before_loop(State, TimerRef, Messages);
 		{timeout, TimerRef, linger_timeout} ->
 			terminate_linger_timeout(State, Messages);
 		{timeout, TimerRef, {send_timeout, Deadline}} ->
@@ -1618,7 +1618,7 @@ terminate_linger_loop(State=#state{parent=Parent, socket=Socket},
 			sys:handle_system_msg(Request, From, Parent, ?MODULE, [],
 				{linger, State, Timer, Messages});
 		_ ->
-			terminate_linger_loop(State, Timer, Messages)
+			terminate_linger_loop(State, TimerRef, Messages)
 	end.
 
 %% We set {linger, {true, 0}} before the linger loop because when
@@ -1696,7 +1696,7 @@ terminate_linger_flush_wait(State, Messages, Deadline) ->
 	if
 		Deadline =:= infinity; Now < Deadline ->
 			TimerRef = erlang:start_timer(100, self(), {send_timeout, Deadline}),
-			terminate_linger_loop(State, {send_timeout, TimerRef}, Messages);
+			terminate_linger_loop(State, TimerRef, Messages);
 		true ->
 			ok
 	end.
