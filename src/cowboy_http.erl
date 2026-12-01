@@ -168,8 +168,7 @@
 }).
 
 %% State of the linger loop when handling system messages.
--type linger_misc() :: {linger, #state{},
-	{linger, reference() | undefined} | {send_timeout, reference()}, tuple()}.
+-type linger_misc() :: {linger, #state{}, reference() | undefined, tuple()}.
 
 -include_lib("cowlib/include/cow_inline.hrl").
 -include_lib("cowlib/include/cow_parse.hrl").
@@ -1843,7 +1842,7 @@ terminate_linger_loop(State=#state{parent=Parent, socket=Socket},
 			terminate_linger_flush(State, Messages, Deadline);
 		{system, From, Request} ->
 			sys:handle_system_msg(Request, From, Parent, ?MODULE, [],
-				{linger, State, Timer, Messages});
+				{linger, State, TimerRef, Messages});
 		_ ->
 			terminate_linger_loop(State, TimerRef, Messages)
 	end.
@@ -1932,8 +1931,8 @@ terminate_linger_flush_wait(State, Messages, Deadline) ->
 
 -spec system_continue(_, _, #state{} | linger_misc()) -> ok.
 
-system_continue(_, _, {linger, State, Timer, Messages}) ->
-	terminate_linger_loop(State, Timer, Messages);
+system_continue(_, _, {linger, State, TimerRef, Messages}) ->
+	terminate_linger_loop(State, TimerRef, Messages);
 system_continue(_, _, State) ->
 	before_loop(State).
 
