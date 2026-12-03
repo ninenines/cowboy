@@ -149,34 +149,226 @@ idle_timeout_infinity(Config) ->
 		cowboy:stop_listener(?FUNCTION_NAME)
 	end.
 
-idle_timeout_reset_on_data(Config) ->
-	doc("Terminate when the idle timeout is reached."),
-	ProtoOpts = #{
-		env => #{dispatch => init_dispatch(Config)},
-		idle_timeout => 1000
-	},
-	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}], ProtoOpts),
-	Port = ranch:get_port(?FUNCTION_NAME),
+idle_timeout_ping_without_request(Config) ->
+	doc("PING frames do not postpone the idle timeout "
+		"when no request is in progress."),
+	Port = do_start_idle_listener(?FUNCTION_NAME, Config, 1000),
 	try
 		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
-		%% We wait a little, send a PING, receive a PING ack.
-		{error, timeout} = gen_tcp:recv(Socket, 17, 500),
-		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
-		{ok, <<8:24, 6:8, 0:7, 1:1, 0:96>>} = gen_tcp:recv(Socket, 17, 1000),
-		%% Again.
-		{error, timeout} = gen_tcp:recv(Socket, 17, 500),
-		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
-		{ok, <<8:24, 6:8, 0:7, 1:1, 0:96>>} = gen_tcp:recv(Socket, 17, 1000),
-		%% And one more time.
-		{error, timeout} = gen_tcp:recv(Socket, 17, 500),
-		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
-		{ok, <<8:24, 6:8, 0:7, 1:1, 0:96>>} = gen_tcp:recv(Socket, 17, 1000),
-		%% The connection goes away soon after we stop sending data.
-		timer:sleep(1000),
-		{ok, << _:24, 7:8, _:72, 0:32 >>} = gen_tcp:recv(Socket, 17, 1000),
+		%% Longer than the idle timeout. A PING used to reset it.
+		Deadline = erlang:monotonic_time(millisecond) + 3000,
+		goaway = do_ping_until(Socket, Deadline),
 		gen_tcp:close(Socket)
 	after
 		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_continuation_without_request(Config) ->
+	doc("An unfinished header block does not postpone the idle timeout."),
+	Port = do_start_idle_listener(?FUNCTION_NAME, Config, 1000),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		%% HEADERS without END_HEADERS. The stream does not exist yet.
+		ok = gen_tcp:send(Socket, <<0:24, 1:8, 0:9, 1:31>>),
+		Deadline = erlang:monotonic_time(millisecond) + 3000,
+		goaway = do_continuation_until(Socket, Deadline),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_ping_after_request(Config) ->
+	doc("PING frames do not postpone the idle timeout "
+		"after the last request has ended."),
+	Port = do_start_idle_listener(?FUNCTION_NAME, Config, 1000),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, do_idle_get_block())),
+		%% The response ends the stream. Further PINGs must not keep it open.
+		Deadline = erlang:monotonic_time(millisecond) + 3000,
+		goaway = do_ping_until(Socket, Deadline),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_reset_with_request(Config) ->
+	doc("Data received while a request is in progress postpones the idle timeout."),
+	Dispatch = cowboy_router:compile([{"localhost", [
+		{"/", loop_handler_timeout_h, []}
+	]}]),
+	Port = do_start_idle_dispatch(?FUNCTION_NAME, 1000, Dispatch),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, do_idle_get_block())),
+		%% The handler stays up for 6s. PINGs must keep the connection
+		%% past the idle timeout, and stopping them must close it.
+		OpenUntil = erlang:monotonic_time(millisecond) + 3000,
+		timeout = do_ping_until(Socket, OpenUntil),
+		Deadline = erlang:monotonic_time(millisecond) + 3000,
+		goaway = do_recv_goaway(Socket, Deadline),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_request_resets(Config) ->
+	doc("Receiving a request resets an idle timeout that was already running."),
+	Port = do_start_idle_listener(?FUNCTION_NAME, Config, 4000),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		%% Most of the idle timeout has elapsed. The request must
+		%% start a new period: the connection is still up well after
+		%% the time that was left, then closes once that period ends.
+		timer:sleep(3000),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, do_idle_get_block())),
+		StillOpen = erlang:monotonic_time(millisecond) + 2500,
+		timeout = do_recv_goaway(Socket, StillOpen),
+		Deadline = erlang:monotonic_time(millisecond) + 4000,
+		goaway = do_recv_goaway(Socket, Deadline),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_push_does_not_reset(Config) ->
+	doc("A server push does not reset the idle timeout."),
+	Dispatch = cowboy_router:compile([{"localhost", [
+		{"/", loop_handler_push_h, []}
+	]}]),
+	%% 3000ms idle period. The handler pushes at 2000ms.
+	%% Restarting the timer there would keep the connection
+	%% open past the deadline below.
+	Port = do_start_idle_dispatch(?FUNCTION_NAME, 3000, Dispatch),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, do_idle_get_block())),
+		Deadline = erlang:monotonic_time(millisecond) + 4200,
+		goaway = do_recv_push_goaway(Socket, Deadline),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+do_start_idle_listener(Name, Config, IdleTimeout) ->
+	do_start_idle_dispatch(Name, IdleTimeout, init_dispatch(Config)).
+
+do_start_idle_dispatch(Name, IdleTimeout, Dispatch) ->
+	ProtoOpts = #{
+		env => #{dispatch => Dispatch},
+		idle_timeout => IdleTimeout
+	},
+	{ok, _} = cowboy:start_clear(Name, [{port, 0}], ProtoOpts),
+	ranch:get_port(Name).
+
+do_idle_get_block() ->
+	{Block, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>}
+	]),
+	iolist_to_binary(Block).
+
+%% PING until Deadline. A NO_ERROR GOAWAY ends the loop.
+do_ping_until(Socket, Deadline) ->
+	Now = erlang:monotonic_time(millisecond),
+	if
+		Now >= Deadline ->
+			timeout;
+		true ->
+			ok = gen_tcp:send(Socket, cow_http2:ping(0)),
+			case do_recv_goaway(Socket, min(Deadline, Now + 200)) of
+				timeout ->
+					do_ping_until(Socket, Deadline);
+				Other ->
+					Other
+			end
+	end.
+
+%% One-byte CONTINUATION frames until Deadline.
+do_continuation_until(Socket, Deadline) ->
+	Now = erlang:monotonic_time(millisecond),
+	if
+		Now >= Deadline ->
+			timeout;
+		true ->
+			ok = gen_tcp:send(Socket, <<1:24, 9:8, 0:9, 1:31, 0>>),
+			case do_recv_goaway(Socket, min(Deadline, Now + 200)) of
+				timeout ->
+					do_continuation_until(Socket, Deadline);
+				Other ->
+					Other
+			end
+	end.
+
+%% PUSH_PROMISE, then a NO_ERROR GOAWAY. The push must be observed
+%% so a connection that dies before the push does not pass.
+do_recv_push_goaway(Socket, Deadline) ->
+	do_recv_push_goaway(Socket, Deadline, false).
+
+do_recv_push_goaway(Socket, Deadline, SawPush) ->
+	case do_read_frame(Socket, Deadline) of
+		timeout when SawPush ->
+			timeout;
+		timeout ->
+			no_push;
+		{frame, 5, _} ->
+			do_recv_push_goaway(Socket, Deadline, true);
+		{frame, 7, Payload} when SawPush ->
+			<<_:32, 0:32, _/binary>> = Payload,
+			goaway;
+		{frame, 7, _} ->
+			goaway_before_push;
+		{frame, _, _} ->
+			do_recv_push_goaway(Socket, Deadline, SawPush);
+		{error, timeout} ->
+			case SawPush of
+				true -> timeout;
+				false -> no_push
+			end;
+		{error, closed} ->
+			closed
+	end.
+
+do_read_frame(Socket, Deadline) ->
+	Now = erlang:monotonic_time(millisecond),
+	if
+		Now >= Deadline ->
+			timeout;
+		true ->
+			case gen_tcp:recv(Socket, 3, Deadline - Now) of
+				{error, Reason} ->
+					{error, Reason};
+				{ok, <<Len:24>>} ->
+					{ok, <<Type:8, _:8, _:32, Payload:Len/binary>>}
+						= gen_tcp:recv(Socket, 6 + Len, 5000),
+					{frame, Type, Payload}
+			end
+	end.
+
+do_recv_goaway(Socket, Deadline) ->
+	Now = erlang:monotonic_time(millisecond),
+	if
+		Now >= Deadline ->
+			timeout;
+		true ->
+			case gen_tcp:recv(Socket, 3, Deadline - Now) of
+				{error, timeout} ->
+					timeout;
+				{error, closed} ->
+					closed;
+				{ok, <<Len:24>>} ->
+					{ok, <<Type:8, _:8, _:32, Payload:Len/binary>>}
+						= gen_tcp:recv(Socket, 6 + Len, 5000),
+					case Type of
+						7 ->
+							<<_:32, 0:32, _/binary>> = Payload,
+							goaway;
+						_ ->
+							do_recv_goaway(Socket, Deadline)
+					end
+			end
 	end.
 
 idle_timeout_on_send(Config) ->
