@@ -589,15 +589,23 @@ dispatch_frame(State=#state{opts=Opts, frag_state=FragState, frag_buffer=SoFar},
 		{close, CloseCode, Payload} ->
 			websocket_close(State, HandlerState, {remote, CloseCode, Payload});
 		Frame = ping ->
-			transport_send(State, nofin, frame(pong, State)),
-			handler_call(State, HandlerState,
-				#ps_header{buffer=RemainingData},
-				websocket_handle, Frame, fun parse_header/3);
+			case transport_send(State, nofin, frame(pong, State)) of
+				ok ->
+					handler_call(State, HandlerState,
+						#ps_header{buffer=RemainingData},
+						websocket_handle, Frame, fun parse_header/3);
+				Error = {error, _} ->
+					terminate(State, HandlerState, Error)
+			end;
 		Frame = {ping, Payload} ->
-			transport_send(State, nofin, frame({pong, Payload}, State)),
-			handler_call(State, HandlerState,
-				#ps_header{buffer=RemainingData},
-				websocket_handle, Frame, fun parse_header/3);
+			case transport_send(State, nofin, frame({pong, Payload}, State)) of
+				ok ->
+					handler_call(State, HandlerState,
+						#ps_header{buffer=RemainingData},
+						websocket_handle, Frame, fun parse_header/3);
+				Error = {error, _} ->
+					terminate(State, HandlerState, Error)
+			end;
 		Frame ->
 			handler_call(State, HandlerState,
 				#ps_header{buffer=RemainingData},
@@ -704,9 +712,18 @@ transport_send(#state{transport={data_delivery, stream_handlers},
 	Pid ! {Stream, {data, IsFin, Data}},
 	ok;
 transport_send(#state{transport={data_delivery, relay},
-		socket=Stream={Pid, _}}, IsFin, Data) ->
-	Pid ! {'$cowboy_relay_command', Stream, {data, IsFin, Data}},
-	ok;
+		parent=Parent, socket=Stream={Pid, _}}, IsFin, Data) ->
+	Ref = make_ref(),
+	Pid ! {'$cowboy_relay_command', Stream, {data, IsFin, Data, Ref}},
+	%% Ranch send_timeout defaults to 30000. This process does not
+	%% have the socket option.
+	receive
+		{'$cowboy_relay_data', {ConnPid, _StreamID}, {ack, Ref}}
+				when ConnPid =:= Parent ->
+			ok
+	after 30000 ->
+		{error, timeout}
+	end;
 transport_send(#state{socket=Socket, transport=Transport}, _, Data) ->
 	Transport:send(Socket, Data).
 
@@ -771,11 +788,20 @@ frame(Frame, #state{extensions=Extensions}) ->
 	cow_ws:frame(Frame, Extensions).
 
 -spec terminate(#state{}, any(), terminate_reason()) -> no_return().
-terminate(State=#state{shutdown_reason=Shutdown}, HandlerState, Reason) ->
+terminate(State=#state{shutdown_reason=Shutdown, transport=Transport},
+		HandlerState, Reason) ->
 	handler_terminate(State, HandlerState, Reason),
-	case Shutdown of
-		normal -> exit(normal);
-		_ -> exit({shutdown, Shutdown})
+	case {Transport, Reason} of
+		%% A normal exit would queue an empty DATA frame behind
+		%% the frame that timed out. {shutdown, _} becomes
+		%% internal_error and is not logged.
+		{{data_delivery, relay}, {error, timeout}} ->
+			exit({shutdown, timeout});
+		_ ->
+			case Shutdown of
+				normal -> exit(normal);
+				_ -> exit({shutdown, Shutdown})
+			end
 	end.
 
 handler_terminate(#state{handler=Handler, req=Req}, HandlerState, Reason) ->

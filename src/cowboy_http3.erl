@@ -907,9 +907,14 @@ send_instructions(State=#state{conn=Conn, local_encoder_id=EncoderID},
 
 %% Relay data delivery commands.
 
-relay_command(State, StreamID, DataCmd = {data, _, _}) ->
-	Stream = stream_get(State, StreamID),
-	commands(State, Stream, [DataCmd]);
+relay_command(State, StreamID, {data, IsFin, Data, Ref}) ->
+	%% Match the pid first. A fin may remove the stream.
+	Stream = #stream{status={relaying, _, Pid}} = stream_get(State, StreamID),
+	State1 = commands(State, Stream, [{data, IsFin, Data}]),
+	%% The QUIC stack accepted the payload. There is no Cowboy
+	%% send buffer to withhold this ack for.
+	Pid ! {'$cowboy_relay_data', {self(), StreamID}, {ack, Ref}},
+	State1;
 relay_command(State=#state{conn=Conn}, StreamID, active) ->
 	ok = maybe_socket_error(State,
 		cowboy_quicer:setopt(Conn, StreamID, active, true)),

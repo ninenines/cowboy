@@ -61,7 +61,15 @@ end_per_group(Name, _) ->
 init_per_testcase(Name, Config) when
 		Name =:= websocket_data_delivery_n;
 		Name =:= websocket_data_delivery_n_passive;
-		Name =:= websocket_data_delivery_n_conn_window ->
+		Name =:= websocket_data_delivery_n_conn_window;
+		Name =:= websocket_relay_send_pause;
+		Name =:= websocket_relay_conn_pause;
+		Name =:= websocket_relay_pause_reset;
+		Name =:= websocket_relay_closed_reset;
+		Name =:= websocket_relay_send_timeout;
+		Name =:= websocket_relay_fin_ack;
+		Name =:= websocket_relay_fin_flush_ack;
+		Name =:= websocket_relay_pong_timeout ->
 	case config(ref, Config) of
 		h2_relay -> Config;
 		_ -> {skip, "HTTP/2 relay only."}
@@ -372,6 +380,396 @@ websocket_data_delivery_n_conn_window(Config) ->
 		|| _ <- lists:seq(1, 30)],
 	HoldPid ! release,
 	gun:close(ConnPid).
+
+websocket_relay_send_pause(Config0) ->
+	doc("HTTP/2 relay acks a send that stays under the stream buffer limit. "
+		"The send that crosses waits until a window update."),
+	Config = cowboy_test:init_http(?FUNCTION_NAME, #{
+		enable_connect_protocol => true,
+		%% A 100-byte binary frame is 102 bytes on the wire.
+		%% The second crosses a 200-byte buffer and waits for the ack.
+		max_stream_buffer_size => 200,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/send_pause", ws_send_pause_h, #{data_delivery => relay}}
+		]}])}
+	}, Config0),
+	try
+		{ok, Socket, _} = http2_SUITE:do_handshake(#{initial_window_size => 0}, Config),
+		{_, _} = do_pause_connect(Socket, 1, "/send_pause",
+			cow_hpack:init(), cow_hpack:init()),
+		WsPid = do_pause_ready(Socket, 1),
+		Payload = binary:copy(<<$x>>, 100),
+		%% Under the limit. The next frame crosses it and waits.
+		%% Wait until the session has handed the frame to the connection,
+		%% then until the connection has accepted it.
+		WsPid ! {send, Payload},
+		receive sent -> ok end,
+		do_pause_ping(Socket),
+		WsPid ! {send, Payload},
+		receive
+			sent -> error(continued)
+		after 1000 ->
+			ok
+		end,
+		ok = gen_tcp:send(Socket, cow_http2:window_update(1, 65535)),
+		receive sent -> ok end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+websocket_relay_conn_pause(Config0) ->
+	doc("HTTP/2 relay withholds the ack when the connection send buffer is full. "
+		"Draining one stream acks the other."),
+	Config = cowboy_test:init_http(?FUNCTION_NAME, #{
+		enable_connect_protocol => true,
+		%% A 100-byte binary frame is 102 bytes on the wire.
+		%% The second crosses a 200-byte buffer and waits for the ack.
+		max_connection_buffer_size => 200,
+		max_stream_buffer_size => 100000,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/send_pause", ws_send_pause_h, #{data_delivery => relay}}
+		]}])}
+	}, Config0),
+	try
+		{ok, Socket, _} = http2_SUITE:do_handshake(#{initial_window_size => 0}, Config),
+		{Enc1, Dec1} = do_pause_connect(Socket, 1, "/send_pause",
+			cow_hpack:init(), cow_hpack:init()),
+		A = do_pause_ready(Socket, 1),
+		Payload = binary:copy(<<$x>>, 100),
+		%% Wait until the session has handed the frame to the connection,
+		%% then until the connection has accepted it.
+		A ! {send, Payload},
+		receive sent -> ok end,
+		do_pause_ping(Socket),
+		%% The frame that crosses the connection buffer waits.
+		A ! {send, Payload},
+		receive
+			sent -> error(continued)
+		after 1000 ->
+			ok
+		end,
+		{_, _} = do_pause_connect(Socket, 3, "/send_pause", Enc1, Dec1),
+		B = do_pause_ready(Socket, 3),
+		%% The connection buffer is already full. This send waits too.
+		B ! {send, Payload},
+		receive
+			sent -> error(continued)
+		after 1000 ->
+			ok
+		end,
+		ok = gen_tcp:send(Socket, cow_http2:window_update(1, 65535)),
+		receive sent -> ok end,
+		receive sent -> ok end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+websocket_relay_pause_reset(Config0) ->
+	doc("Resetting the stream that holds queued DATA acks the other relay."),
+	Config = cowboy_test:init_http(?FUNCTION_NAME, #{
+		enable_connect_protocol => true,
+		%% A 100-byte binary frame is 102 bytes on the wire.
+		%% The second crosses a 200-byte buffer and waits for the ack.
+		max_connection_buffer_size => 200,
+		max_stream_buffer_size => 100000,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/send_pause", ws_send_pause_h, #{data_delivery => relay}}
+		]}])}
+	}, Config0),
+	try
+		{ok, Socket, _} = http2_SUITE:do_handshake(#{initial_window_size => 0}, Config),
+		{Enc1, Dec1} = do_pause_connect(Socket, 1, "/send_pause",
+			cow_hpack:init(), cow_hpack:init()),
+		A = do_pause_ready(Socket, 1),
+		Payload = binary:copy(<<$x>>, 100),
+		%% A fills the connection buffer and waits.
+		%% Wait until the session has handed the frame to the connection,
+		%% then until the connection has accepted it.
+		A ! {send, Payload},
+		receive sent -> ok end,
+		do_pause_ping(Socket),
+		A ! {send, Payload},
+		receive
+			sent -> error(continued)
+		after 1000 ->
+			ok
+		end,
+		%% B waits on the same buffer. No frame is acked.
+		{_, _} = do_pause_connect(Socket, 3, "/send_pause", Enc1, Dec1),
+		B = do_pause_ready(Socket, 3),
+		B ! {send, Payload},
+		receive
+			sent -> error(continued)
+		after 1000 ->
+			ok
+		end,
+		%% Discard A's queue. B must proceed with no window update.
+		ok = gen_tcp:send(Socket, cow_http2:rst_stream(1, cancel)),
+		receive sent -> ok end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+websocket_relay_closed_reset(Config0) ->
+	doc("Resetting the stream that holds queued DATA acks a relay "
+		"whose own stream has already finished."),
+	Config = cowboy_test:init_http(?FUNCTION_NAME, #{
+		enable_connect_protocol => true,
+		%% A 100-byte binary frame is 102 bytes on the wire.
+		%% The second crosses a 200-byte buffer and waits for the ack.
+		max_connection_buffer_size => 200,
+		max_stream_buffer_size => 100000,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/send_pause", ws_send_pause_h, #{data_delivery => relay}}
+		]}])}
+	}, Config0),
+	try
+		{ok, Socket, _} = http2_SUITE:do_handshake(#{initial_window_size => 0}, Config),
+		{Enc1, Dec1} = do_pause_connect(Socket, 1, "/send_pause",
+			cow_hpack:init(), cow_hpack:init()),
+		B = do_pause_ready(Socket, 1),
+		Payload = binary:copy(<<$x>>, 100),
+		%% B fills the connection buffer and waits. Its window stays shut.
+		%% Wait until the session has handed the frame to the connection,
+		%% then until the connection has accepted it.
+		B ! {send, Payload},
+		receive sent -> ok end,
+		do_pause_ping(Socket),
+		B ! {send, Payload},
+		receive
+			sent -> error(continued)
+		after 1000 ->
+			ok
+		end,
+		%% A starts while that buffer is full, so it is already blocked.
+		{_, _} = do_pause_connect(Socket, 3, "/send_pause", Enc1, Dec1),
+		A = do_pause_ready(Socket, 3),
+		%% Half-close A and open its window. The close is written at once.
+		ok = gen_tcp:send(Socket, [
+			cow_http2:data(3, fin, <<>>),
+			cow_http2:window_update(3, 65535)
+		]),
+		do_pause_ping(Socket),
+		Monitor = monitor(process, A),
+		A ! close,
+		receive
+			{'DOWN', Monitor, process, A, normal} -> error(closed_early)
+		after 500 ->
+			ok
+		end,
+		%% Discard B. A has nothing queued and must be acked.
+		ok = gen_tcp:send(Socket, cow_http2:rst_stream(1, cancel)),
+		receive
+			{'DOWN', Monitor, process, A, normal} -> ok
+		end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+websocket_relay_send_timeout(Config0) ->
+	doc("A relay send that never gets an ack terminates and resets the stream."),
+	Config = cowboy_test:init_http(?FUNCTION_NAME, #{
+		enable_connect_protocol => true,
+		max_stream_buffer_size => 0,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/send_pause", ws_send_pause_h, #{data_delivery => relay}}
+		]}])}
+	}, Config0),
+	try
+		{ok, Socket, _} = http2_SUITE:do_handshake(#{initial_window_size => 0}, Config),
+		{_, _} = do_pause_connect(Socket, 1, "/send_pause",
+			cow_hpack:init(), cow_hpack:init()),
+		WsPid = do_pause_ready(Socket, 1),
+		WsPid ! {send, <<$x>>},
+		receive
+			{terminated, {error, timeout}} -> ok
+		end,
+		%% Skip flow-control updates. The reset is INTERNAL_ERROR,
+		%% and the queued frame must not be written afterwards.
+		Rst = fun Rst() ->
+			{ok, << Len:24, Type:8, Flags:8, _:1, StreamID:31 >>}
+				= gen_tcp:recv(Socket, 9, 2000),
+			Payload = case Len of
+				0 -> <<>>;
+				_ ->
+					{ok, Data} = gen_tcp:recv(Socket, Len, 2000),
+					Data
+			end,
+			case {Type, Flags, StreamID, Payload} of
+				{3, _, 1, <<2:32>>} -> ok;
+				{8, _, _, _} -> Rst();
+				Frame -> error({expected_internal_error, Frame})
+			end
+		end,
+		ok = Rst(),
+		ok = gen_tcp:send(Socket, [
+			cow_http2:window_update(1, 65535),
+			cow_http2:ping(0)
+		]),
+		{ok, << Len:24, Type:8, Flags:8, _:1, StreamID:31 >>}
+			= gen_tcp:recv(Socket, 9, 2000),
+		Payload = case Len of
+			0 -> <<>>;
+			_ ->
+				{ok, Data} = gen_tcp:recv(Socket, Len, 2000),
+				Data
+		end,
+		case {Type, Flags, StreamID, Payload} of
+			{6, 1, 0, _} -> ok;
+			{8, _, _, _} ->
+				{ok, << Len2:24, 6:8, 1:8, _:1, 0:31 >>}
+					= gen_tcp:recv(Socket, 9, 2000),
+				case Len2 of
+					0 -> ok;
+					_ ->
+						{ok, _} = gen_tcp:recv(Socket, Len2, 2000),
+						ok
+				end;
+			Frame ->
+				error({data_after_reset, Frame})
+		end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+websocket_relay_fin_ack(Config0) ->
+	doc("A relay close is acked when the client has already half-closed the stream."),
+	Config = cowboy_test:init_http(?FUNCTION_NAME, #{
+		enable_connect_protocol => true,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/send_pause", ws_send_pause_h, #{data_delivery => relay}}
+		]}])}
+	}, Config0),
+	try
+		{ok, Socket, _} = http2_SUITE:do_handshake(#{initial_window_size => 0}, Config),
+		{_, _} = do_pause_connect(Socket, 1, "/send_pause",
+			cow_hpack:init(), cow_hpack:init()),
+		WsPid = do_pause_ready(Socket, 1),
+		%% Remote fin, then enough stream window to send the close.
+		ok = gen_tcp:send(Socket, [
+			cow_http2:data(1, fin, <<>>),
+			cow_http2:window_update(1, 65535)
+		]),
+		do_pause_ping(Socket),
+		Monitor = monitor(process, WsPid),
+		WsPid ! close,
+		receive
+			{'DOWN', Monitor, process, WsPid, normal} -> ok
+		end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+websocket_relay_fin_flush_ack(Config0) ->
+	doc("A queued relay close is acked when the flush completes the stream."),
+	Config = cowboy_test:init_http(?FUNCTION_NAME, #{
+		enable_connect_protocol => true,
+		max_stream_buffer_size => 0,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/send_pause", ws_send_pause_h, #{data_delivery => relay}}
+		]}])}
+	}, Config0),
+	try
+		{ok, Socket, _} = http2_SUITE:do_handshake(#{initial_window_size => 0}, Config),
+		{_, _} = do_pause_connect(Socket, 1, "/send_pause",
+			cow_hpack:init(), cow_hpack:init()),
+		WsPid = do_pause_ready(Socket, 1),
+		ok = gen_tcp:send(Socket, cow_http2:data(1, fin, <<>>)),
+		do_pause_ping(Socket),
+		Monitor = monitor(process, WsPid),
+		WsPid ! close,
+		receive
+			{'DOWN', Monitor, process, WsPid, normal} -> error(closed_early)
+		after 500 ->
+			ok
+		end,
+		ok = gen_tcp:send(Socket, cow_http2:window_update(1, 65535)),
+		receive
+			{'DOWN', Monitor, process, WsPid, normal} -> ok
+		end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+websocket_relay_pong_timeout(Config0) ->
+	doc("An automatic pong that never gets an ack terminates the session."),
+	Config = cowboy_test:init_http(?FUNCTION_NAME, #{
+		enable_connect_protocol => true,
+		max_stream_buffer_size => 0,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/send_pause", ws_send_pause_h, #{data_delivery => relay}}
+		]}])}
+	}, Config0),
+	try
+		{ok, Socket, _} = http2_SUITE:do_handshake(#{initial_window_size => 0}, Config),
+		{_, _} = do_pause_connect(Socket, 1, "/send_pause",
+			cow_hpack:init(), cow_hpack:init()),
+		_ = do_pause_ready(Socket, 1),
+		Ping = <<1:1, 0:3, 9:4, 1:1, 0:7, 16#37fa213d:32>>,
+		ok = gen_tcp:send(Socket, cow_http2:data(1, nofin, Ping)),
+		receive
+			{terminated, {error, timeout}} -> ok
+		end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+do_pause_connect(Socket, StreamID, Path, Enc0, Dec0) ->
+	{ReqBlock, Enc} = cow_hpack:encode([
+		{<<":method">>, <<"CONNECT">>},
+		{<<":protocol">>, <<"websocket">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":path">>, Path},
+		{<<":authority">>, <<"localhost">>},
+		{<<"sec-websocket-version">>, <<"13">>},
+		{<<"origin">>, <<"http://localhost">>}
+	], Enc0),
+	ok = gen_tcp:send(Socket, cow_http2:headers(StreamID, nofin, ReqBlock)),
+	{ok, << Len:24, 1:8, _:8, StreamID:32 >>} = gen_tcp:recv(Socket, 9, 1000),
+	{ok, RespBlock} = gen_tcp:recv(Socket, Len, 1000),
+	{RespHeaders, Dec} = cow_hpack:decode(RespBlock, Dec0),
+	{_, <<"200">>} = lists:keyfind(<<":status">>, 1, RespHeaders),
+	{Enc, Dec}.
+
+do_pause_ready(Socket, StreamID) ->
+	Bin = term_to_binary(self()),
+	Len = byte_size(Bin),
+	true = Len =< 125,
+	Mask = 16#37fa213d,
+	Masked = ws_SUITE:do_mask(Bin, Mask, <<>>),
+	ok = gen_tcp:send(Socket, cow_http2:data(StreamID, nofin,
+		<<1:1, 0:3, 2:4, 1:1, Len:7, Mask:32, Masked/binary>>)),
+	receive
+		{ready, Pid} -> Pid
+	end.
+
+do_pause_ping(Socket) ->
+	ok = gen_tcp:send(Socket, cow_http2:ping(0)),
+	do_pause_ping_ack(Socket).
+
+do_pause_ping_ack(Socket) ->
+	{ok, << Len:24, Type:8, Flags:8, _:1, StreamID:31 >>}
+		= gen_tcp:recv(Socket, 9, 2000),
+	_ = case Len of
+		0 -> <<>>;
+		_ ->
+			{ok, Data} = gen_tcp:recv(Socket, Len, 2000),
+			Data
+	end,
+	case {Type, Flags, StreamID} of
+		{6, 1, 0} ->
+			ok;
+		_ ->
+			do_pause_ping_ack(Socket)
+	end.
 
 websocket_deflate_false(Config) ->
 	doc("The {deflate, false} command temporarily disables compression. "
