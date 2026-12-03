@@ -1767,3 +1767,161 @@ send_timeout_close(Config) ->
 	after
 		cowboy:stop_listener(?FUNCTION_NAME)
 	end.
+
+connection_buffer_full_off_on_rst(_Config) ->
+	doc("Resetting a stream whose queued DATA drops the connection "
+		"buffer under its max clears the alarm for a stream that is "
+		"under its own max."),
+	Ref = ?FUNCTION_NAME,
+	{ok, _} = cowboy:start_clear(Ref, [{port, 0}], #{
+		max_connection_buffer_size => 200,
+		max_stream_buffer_size => 100000,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/", buffer_alarm_h, self()}
+		]}])}
+	}),
+	Port = ranch:get_port(Ref),
+	try
+		{ok, Socket, _} = do_handshake(#{initial_window_size => 0},
+			[{port, Port}]),
+		%% A and B are open. Their bodies will sit in the send buffer.
+		{A, Enc} = do_buffer_alarm_open(Socket, 1, cow_hpack:init(), fin),
+		{B, _} = do_buffer_alarm_open(Socket, 3, Enc, fin),
+		%% 150 then 150. The second crosses the connection max of 200.
+		A ! {send, self(), binary:copy(<<$a>>, 150)},
+		receive sent -> ok after 1000 -> error(send_timeout) end,
+		A ! {send, self(), binary:copy(<<$a>>, 150)},
+		receive sent -> ok after 1000 -> error(send_timeout) end,
+		%% B is under its stream max and blocks on the connection alarm.
+		B ! {send, self(), binary:copy(<<$b>>, 50)},
+		receive sent -> error(continued) after 500 -> ok end,
+		%% Discard A's queue. B must be acked with no window update.
+		ok = gen_tcp:send(Socket, cow_http2:rst_stream(1, cancel)),
+		receive sent -> ok after 1000 -> error(alarm_timeout) end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(Ref)
+	end.
+
+connection_buffer_full_off_skips_full_stream(_Config) ->
+	doc("A stream still over its own max stays blocked when a reset "
+		"brings the connection buffer back under its max."),
+	Ref = ?FUNCTION_NAME,
+	{ok, _} = cowboy:start_clear(Ref, [{port, 0}], #{
+		max_connection_buffer_size => 300,
+		max_stream_buffer_size => 100,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/", buffer_alarm_h, self()}
+		]}])}
+	}),
+	Port = ranch:get_port(Ref),
+	try
+		{ok, Socket, _} = do_handshake(#{initial_window_size => 0},
+			[{port, Port}]),
+		{A, Enc} = do_buffer_alarm_open(Socket, 1, cow_hpack:init(), fin),
+		{B, _} = do_buffer_alarm_open(Socket, 3, Enc, fin),
+		%% B crosses its stream max of 100. The chunk is acked.
+		B ! {send, self(), binary:copy(<<$b>>, 150)},
+		receive sent -> ok after 1000 -> error(send_timeout) end,
+		%% A crosses the connection max of 300.
+		A ! {send, self(), binary:copy(<<$a>>, 200)},
+		receive sent -> ok after 1000 -> error(send_timeout) end,
+		%% B is still over its stream max, so the connection off must not resume it.
+		B ! {send, self(), binary:copy(<<$b>>, 10)},
+		receive sent -> error(continued) after 500 -> ok end,
+		ok = gen_tcp:send(Socket, cow_http2:rst_stream(1, cancel)),
+		receive sent -> error(resumed) after 500 -> ok end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(Ref)
+	end.
+
+connection_buffer_full_off_on_trailer_reject(_Config) ->
+	doc("Rejecting trailers that drop queued DATA clears the connection "
+		"buffer alarm for a stream under its own max."),
+	%% The four request pseudo-headers are 174. Trailers must be larger.
+	Ref = ?FUNCTION_NAME,
+	{ok, _} = cowboy:start_clear(Ref, [{port, 0}], #{
+		max_connection_buffer_size => 200,
+		max_stream_buffer_size => 100000,
+		max_header_list_size => 174,
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/", buffer_alarm_h, self()}
+		]}])}
+	}),
+	Port = ranch:get_port(Ref),
+	try
+		{ok, Socket, _} = do_handshake(#{initial_window_size => 0},
+			[{port, Port}]),
+		%% A stays open so the client can send trailers.
+		{A, Enc1} = do_buffer_alarm_open(Socket, 1, cow_hpack:init(), nofin),
+		{B, Enc2} = do_buffer_alarm_open(Socket, 3, Enc1, fin),
+		A ! {send, self(), binary:copy(<<$a>>, 150)},
+		receive sent -> ok after 1000 -> error(send_timeout) end,
+		A ! {send, self(), binary:copy(<<$a>>, 150)},
+		receive sent -> ok after 1000 -> error(send_timeout) end,
+		B ! {send, self(), binary:copy(<<$b>>, 50)},
+		receive sent -> error(continued) after 500 -> ok end,
+		%% 7 + 200 + 32 is over the header list limit of 174.
+		{TrailerBlock, _} = cow_hpack:encode([
+			{<<"trailer">>, binary:copy(<<$t>>, 200)}
+		], Enc2),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, TrailerBlock)),
+		{ok, << _:24, 3:8, _:8, 1:32, 11:32 >>} = gen_tcp:recv(Socket, 13, 1000),
+		receive sent -> ok after 1000 -> error(alarm_timeout) end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(Ref)
+	end.
+
+connection_buffer_full_off_once(_Config) ->
+	doc("A stream error that drops queued DATA sends connection_buffer_full off once."),
+	Ref = ?FUNCTION_NAME,
+	{ok, _} = cowboy:start_clear(Ref, [{port, 0}], #{
+		max_connection_buffer_size => 200,
+		max_stream_buffer_size => 100000,
+		stream_handlers => [buffer_alarm_off_h, cowboy_stream_h],
+		alarm_pid => self(),
+		env => #{dispatch => cowboy_router:compile([{'_', [
+			{"/", buffer_alarm_h, self()}
+		]}])}
+	}),
+	Port = ranch:get_port(Ref),
+	try
+		{ok, Socket, _} = do_handshake(#{initial_window_size => 0},
+			[{port, Port}]),
+		{A, Enc} = do_buffer_alarm_open(Socket, 1, cow_hpack:init(), fin),
+		{B, _} = do_buffer_alarm_open(Socket, 3, Enc, fin),
+		A ! {send, self(), binary:copy(<<$a>>, 150)},
+		receive sent -> ok after 1000 -> error(send_timeout) end,
+		A ! {send, self(), binary:copy(<<$a>>, 150)},
+		receive sent -> ok after 1000 -> error(send_timeout) end,
+		B ! {send, self(), binary:copy(<<$b>>, 50)},
+		receive sent -> error(continued) after 500 -> ok end,
+		%% DATA on a half-closed stream. The machine keeps the queued DATA.
+		ok = gen_tcp:send(Socket, cow_http2:data(1, fin, <<"x">>)),
+		{ok, << _:24, 3:8, _:8, 1:32, 5:32 >>} = gen_tcp:recv(Socket, 13, 1000),
+		receive sent -> ok after 1000 -> error(alarm_timeout) end,
+		receive {alarm_off, _} -> ok end,
+		receive {alarm_off, _} -> error(alarm_twice) after 1000 -> ok end,
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(Ref)
+	end.
+
+do_buffer_alarm_open(Socket, StreamID, Enc0, IsFin) ->
+	Headers = [
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>}
+	],
+	{Block, Enc} = cow_hpack:encode(Headers, Enc0),
+	ok = gen_tcp:send(Socket, cow_http2:headers(StreamID, IsFin, Block)),
+	{ok, << Len:24, 1:8, _:8, StreamID:32 >>} = gen_tcp:recv(Socket, 9, 1000),
+	{ok, _} = gen_tcp:recv(Socket, Len, 1000),
+	receive
+		{ready, Pid} -> {Pid, Enc}
+	after 1000 ->
+		error(ready_timeout)
+	end.

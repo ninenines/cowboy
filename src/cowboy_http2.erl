@@ -476,7 +476,11 @@ frame(State=#state{http2_machine=HTTP2Machine0}, Frame) ->
 			%% @todo Propagate trailers.
 			State#state{http2_machine=HTTP2Machine};
 		{ok, {rst_stream, StreamID, Reason}, HTTP2Machine} ->
-			rst_stream_frame(State#state{http2_machine=HTTP2Machine}, StreamID, Reason);
+			%% The machine already dropped this stream's queued DATA.
+			ConnBefore = cow_http2_machine:get_connection_local_buffer_size(HTTP2Machine0),
+			State1 = rst_stream_frame(State#state{http2_machine=HTTP2Machine},
+				StreamID, Reason),
+			maybe_alarm_connection_buffer(State1, ConnBefore);
 		{ok, GoAway={goaway, _, _, _}, HTTP2Machine} ->
 			goaway(State#state{http2_machine=HTTP2Machine}, GoAway);
 		{send, SendData, HTTP2Machine} ->
@@ -487,8 +491,11 @@ frame(State=#state{http2_machine=HTTP2Machine0}, Frame) ->
 				SendData),
 			maybe_reset_idle_timeout(State1);
 		{error, {stream_error, StreamID, Reason, Human}, HTTP2Machine} ->
+			%% A rejected header list removes the stream, and its
+			%% queued DATA, before reset_stream/3 would sample.
+			ConnBefore = cow_http2_machine:get_connection_local_buffer_size(HTTP2Machine0),
 			reset_stream(State#state{http2_machine=HTTP2Machine},
-				StreamID, {stream_error, Reason, Human});
+				StreamID, {stream_error, Reason, Human}, ConnBefore);
 		{error, Error={connection_error, _, _}, HTTP2Machine} ->
 			terminate(State#state{http2_machine=HTTP2Machine}, Error)
 	end.
@@ -1407,6 +1414,31 @@ connection_alarm(State0=#state{streams=Streams}, Name, Value) ->
 stream_alarm(State, StreamID, Name, Value) ->
 	info(State, StreamID, {alarm, Name, Value}).
 
+%% Queued DATA was discarded. The connection buffer can cross
+%% under its max without a send, so the usual alarm does not run.
+%% Streams still at or over their own max stay blocked.
+maybe_alarm_connection_buffer(State=#state{opts=Opts, http2_machine=HTTP2Machine,
+		streams=Streams}, ConnBefore) ->
+	MaxConn = maps:get(max_connection_buffer_size, Opts, 16000000),
+	ConnAfter = cow_http2_machine:get_connection_local_buffer_size(HTTP2Machine),
+	case ConnBefore >= MaxConn andalso ConnAfter < MaxConn of
+		true ->
+			MaxStream = maps:get(max_stream_buffer_size, Opts, 8000000),
+			lists:foldl(fun(StreamID, S) ->
+				case cow_http2_machine:get_stream_local_buffer_size(StreamID, HTTP2Machine) of
+					{ok, Size} when Size < MaxStream ->
+						stream_alarm(S, StreamID, connection_buffer_full, off);
+					%% Nothing of this stream remains queued.
+					{error, closed} ->
+						stream_alarm(S, StreamID, connection_buffer_full, off);
+					_ ->
+						S
+				end
+			end, State, maps:keys(Streams));
+		false ->
+			State
+	end.
+
 %% Terminate a stream or the connection.
 
 %% We may have to cancel streams even if we receive multiple
@@ -1661,8 +1693,12 @@ terminate_send_timeout(State=#state{socket=Socket, transport=Transport},
 %% When resetting the stream we are technically sending data
 %% on the socket. However due to implementation complexities
 %% we do not attempt to reset the idle timeout on send.
+reset_stream(State=#state{http2_machine=HTTP2Machine}, StreamID, Error) ->
+	ConnBefore = cow_http2_machine:get_connection_local_buffer_size(HTTP2Machine),
+	reset_stream(State, StreamID, Error, ConnBefore).
+
 reset_stream(State0=#state{socket=Socket, transport=Transport,
-		http2_machine=HTTP2Machine0}, StreamID, Error) ->
+		http2_machine=HTTP2Machine0}, StreamID, Error, ConnBefore) ->
 	Reason = case Error of
 		{internal_error, _, _} -> internal_error;
 		{stream_error, Reason0, _} -> Reason0
@@ -1677,7 +1713,7 @@ reset_stream(State0=#state{socket=Socket, transport=Transport,
 	end,
 	case reset_rate(State1) of
 		{ok, State} ->
-			State;
+			maybe_alarm_connection_buffer(State, ConnBefore);
 		error ->
 			terminate(State1, {connection_error, enhance_your_calm,
 				'Stream reset rate larger than configuration allows. Flood? (CVE-2019-9514)'})
