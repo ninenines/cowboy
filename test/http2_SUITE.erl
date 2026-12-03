@@ -1386,6 +1386,54 @@ stopping_stream_data_window(Config0) ->
 		cowboy:stop_listener(?FUNCTION_NAME)
 	end.
 
+goaway_push_drains_below_buffer_max(Config0) ->
+	doc("Draining a pushed body below the stream buffer max after GOAWAY "
+		"must not crash the connection."),
+	Dispatch = cowboy_router:compile([{"localhost", [
+		{"/push", push_goaway_h, []},
+		{"/blob", push_goaway_h, []}
+	]}]),
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}], #{
+		max_stream_buffer_size => 200,
+		env => #{dispatch => Dispatch}
+	}),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	Config = [{port, Port}|Config0],
+	try
+		{ok, Socket, _} = do_handshake(#{initial_window_size => 0}, Config),
+		{Req, _} = cow_hpack:encode([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"http">>},
+			{<<":authority">>, <<"localhost">>},
+			{<<":path">>, <<"/push">>},
+			{<<"x-test">>, list_to_binary(pid_to_list(self()))}
+		]),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, Req)),
+		receive pushed_body -> ok end,
+		%% The body is queued. GOAWAY then drops the push from Streams.
+		ok = do_await_ping_ack(Socket),
+		ok = gen_tcp:send(Socket, cow_http2:goaway(0, no_error, <<>>)),
+		%% Send one frame. The remainder stays queued under the max.
+		ok = gen_tcp:send(Socket, cow_http2:window_update(2, 16384)),
+		ok = do_await_ping_ack(Socket),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+do_await_ping_ack(Socket) ->
+	ok = gen_tcp:send(Socket, cow_http2:ping(0)),
+	do_await_ping_ack(Socket, gen_tcp:recv(Socket, 9, 2000)).
+
+do_await_ping_ack(Socket, {ok, <<Len:24, 6:8, 1:8, 0:32>>}) ->
+	{ok, _} = gen_tcp:recv(Socket, Len, 2000),
+	ok;
+do_await_ping_ack(Socket, {ok, <<Len:24, _:8, _:8, _:32>>}) ->
+	{ok, _} = gen_tcp:recv(Socket, Len, 2000),
+	do_await_ping_ack(Socket, gen_tcp:recv(Socket, 9, 2000));
+do_await_ping_ack(_, Other) ->
+	error(Other).
+
 early_reset_data_window(Config0) ->
 	doc("DATA that drops the window after an early reset fills it."),
 	ProtoOpts = #{

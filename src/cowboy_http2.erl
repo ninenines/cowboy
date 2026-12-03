@@ -89,11 +89,17 @@
 %% left starts at n and counts down on each relayed DATA
 %% frame. 0 means need_ack was sent. acked means that
 %% acknowledgement arrived while reading was disabled.
+%%
+%% out stays open while both local send buffers are under
+%% their max. {blocked, Ref} means an alarm has gone on, or
+%% relaying started with a buffer already full. Ref is the
+%% send that is waiting, if any.
 -record(relay, {
 	flow :: non_neg_integer(),
 	pid :: pid(),
 	n :: pos_integer(),
-	left :: non_neg_integer() | acked
+	left :: non_neg_integer() | acked,
+	out :: open | {blocked, undefined | reference()}
 }).
 
 -record(stream, {
@@ -1021,9 +1027,11 @@ commands(State0=#state{flow=Flow, streams=Streams}, StreamID,
 			%% the first DATA frame has been received.
 			RelayFlow = maps:get(data_delivery_flow, ModState, 131072),
 			RelayN = maps:get(data_delivery_n, ModState, 100),
+			%% An alarm may have already fired while this stream was running.
+			Out = relay_initial_out(State1, StreamID),
 			State = State1#state{flow=Flow + RelayFlow, streams=Streams#{StreamID => Stream#stream{
 				status={relaying, #relay{flow=RelayFlow, pid=RelayPid,
-					n=RelayN, left=RelayN}},
+					n=RelayN, left=RelayN, out=Out}},
 				flow=RelayFlow}}},
 			commands(State, StreamID, Tail)
 	end;
@@ -1051,8 +1059,22 @@ commands(State=#state{opts=Opts}, StreamID, [Log={log, _, _, _}|Tail]) ->
 
 %% Relay data delivery commands.
 
-relay_command(State, StreamID, DataCmd = {data, _, _}) ->
-	commands(State, StreamID, [DataCmd]);
+relay_command(State0, StreamID, {data, IsFin, Data, Ref}) ->
+	%% The payload is queued before the ack. An alarm on in that
+	%% command blocks this send.
+	State = commands(State0, StreamID, [{data, IsFin, Data}]),
+	case State of
+		#state{streams=#{StreamID := #stream{status={relaying,
+				#relay{out=open, pid=Pid}}}}} ->
+			Pid ! {'$cowboy_relay_data', {self(), StreamID}, {ack, Ref}},
+			State;
+		#state{streams=Streams=#{StreamID := Stream=#stream{status={relaying,
+				Relay=#relay{out={blocked, undefined}}}}}} ->
+			State#state{streams=Streams#{StreamID => Stream#stream{
+				status={relaying, Relay#relay{out={blocked, Ref}}}}}};
+		_ ->
+			State
+	end;
 %% When going active mode again we set the RelayFlow again
 %% and update the window if necessary. An acknowledgement
 %% that arrived while reading was disabled is applied now.
@@ -1093,6 +1115,20 @@ relay_command(State=#state{streams=Streams}, StreamID, ack) ->
 		%% waiting. A late acknowledgement must not kill the connection.
 		_ ->
 			State
+	end.
+
+%% A relay created while a buffer is already full missed the on edge.
+relay_initial_out(#state{opts=Opts, http2_machine=HTTP2Machine}, StreamID) ->
+	MaxConn = maps:get(max_connection_buffer_size, Opts, 16000000),
+	MaxStream = maps:get(max_stream_buffer_size, Opts, 8000000),
+	ConnSize = cow_http2_machine:get_connection_local_buffer_size(HTTP2Machine),
+	case cow_http2_machine:get_stream_local_buffer_size(StreamID, HTTP2Machine) of
+		{ok, StreamSize} when ConnSize < MaxConn, StreamSize < MaxStream ->
+			open;
+		{error, closed} when ConnSize < MaxConn ->
+			open;
+		_ ->
+			{blocked, undefined}
 	end.
 
 %% Empty DATA is not relayed. The session parses the payload,
@@ -1393,7 +1429,7 @@ maybe_send_data_alarm(State=#state{opts=Opts, http2_machine=HTTP2Machine}, HTTP2
 	%% I do not want to document these internal events yet. I am not yet
 	%% convinced it should be {alarm, Name, on|off} and not {internal_event, E}
 	%% or something else entirely. Though alarms are probably right.
-	if
+	State1 = if
 		ConnBufferSizeBefore >= MaxConnBufferSize, ConnBufferSizeAfter < MaxConnBufferSize ->
 			connection_alarm(State, connection_buffer_full, off);
 		ConnBufferSizeBefore < MaxConnBufferSize, ConnBufferSizeAfter >= MaxConnBufferSize ->
@@ -1404,15 +1440,85 @@ maybe_send_data_alarm(State=#state{opts=Opts, http2_machine=HTTP2Machine}, HTTP2
 			stream_alarm(State, StreamID, stream_buffer_full, on);
 		true ->
 			State
-	end.
+	end,
+	%% Finishing the stream replaces its size with the size from
+	%% before, so this downward cross raises no alarm.
+	relay_release_if_closed(State1, StreamID).
 
 connection_alarm(State0=#state{streams=Streams}, Name, Value) ->
 	lists:foldl(fun(StreamID, State) ->
 		stream_alarm(State, StreamID, Name, Value)
 	end, State0, maps:keys(Streams)).
 
+%% on blocks the relay. off releases it only when both buffers
+%% are back under their max. One off is not enough on its own:
+%% the other buffer may still be full.
 stream_alarm(State, StreamID, Name, Value) ->
-	info(State, StreamID, {alarm, Name, Value}).
+	State1 = case Value of
+		on ->
+			relay_block(State, StreamID);
+		off ->
+			relay_release(State, StreamID)
+	end,
+	info(State1, StreamID, {alarm, Name, Value}).
+
+relay_block(State=#state{streams=Streams}, StreamID) ->
+	case Streams of
+		#{StreamID := Stream=#stream{status={relaying,
+				Relay=#relay{out=open}}}} ->
+			State#state{streams=Streams#{StreamID => Stream#stream{
+				status={relaying, Relay#relay{out={blocked, undefined}}}}}};
+		_ ->
+			State
+	end.
+
+relay_release(State=#state{opts=Opts, http2_machine=HTTP2Machine,
+		streams=Streams}, StreamID) ->
+	case Streams of
+		#{StreamID := Stream=#stream{status={relaying,
+				#relay{out={blocked, _}}}}} ->
+			MaxConn = maps:get(max_connection_buffer_size, Opts, 16000000),
+			MaxStream = maps:get(max_stream_buffer_size, Opts, 8000000),
+			ConnSize = cow_http2_machine:get_connection_local_buffer_size(HTTP2Machine),
+			StreamUnder = case cow_http2_machine:get_stream_local_buffer_size(
+					StreamID, HTTP2Machine) of
+				{ok, Size} ->
+					Size < MaxStream;
+				%% Nothing of this stream remains queued.
+				{error, closed} ->
+					true;
+				_ ->
+					false
+			end,
+			case ConnSize < MaxConn andalso StreamUnder of
+				true ->
+					State#state{streams=Streams#{StreamID =>
+						relay_open(StreamID, Stream)}};
+				false ->
+					State
+			end;
+		_ ->
+			State
+	end.
+
+relay_release_if_closed(State=#state{opts=Opts, http2_machine=HTTP2Machine},
+		StreamID) ->
+	MaxConn = maps:get(max_connection_buffer_size, Opts, 16000000),
+	ConnSize = cow_http2_machine:get_connection_local_buffer_size(HTTP2Machine),
+	case cow_http2_machine:get_stream_local_buffer_size(StreamID, HTTP2Machine) of
+		{error, closed} when ConnSize < MaxConn ->
+			relay_release(State, StreamID);
+		_ ->
+			State
+	end.
+
+relay_open(StreamID, Stream=#stream{status={relaying,
+		Relay=#relay{pid=Pid, out={blocked, Ref}}}}) when is_reference(Ref) ->
+	Pid ! {'$cowboy_relay_data', {self(), StreamID}, {ack, Ref}},
+	Stream#stream{status={relaying, Relay#relay{out=open}}};
+relay_open(_, Stream=#stream{status={relaying,
+		Relay=#relay{out={blocked, undefined}}}}) ->
+	Stream#stream{status={relaying, Relay#relay{out=open}}}.
 
 %% Queued DATA was discarded. The connection buffer can cross
 %% under its max without a send, so the usual alarm does not run.
