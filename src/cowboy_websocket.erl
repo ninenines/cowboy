@@ -103,6 +103,8 @@
 	relay_need_ack = false :: boolean(),
 	handler :: module(),
 	key = undefined :: undefined | binary(),
+	%% The linger_timeout option of the HTTP/1.1 connection.
+	linger_timeout = 1000 :: timeout(),
 	timeout_ref = undefined :: undefined | reference(),
 	timeout_num = 0 :: 0..?IDLE_TIMEOUT_TICKS,
 	messages = undefined :: undefined | {atom(), atom(), atom()}
@@ -328,6 +330,7 @@ takeover(Parent, Ref, Socket, Transport, Opts, Buffer,
 		ref=Ref, socket=Socket, transport=Transport,
 		opts=WsOpts#{dynamic_buffer => maps:get(dynamic_buffer, Opts, false)},
 		key=undefined, messages=Messages,
+		linger_timeout=maps:get(linger_timeout, Opts, 1000),
 		%% Dynamic buffer only applies to HTTP/1.1 Websocket.
 		dynamic_buffer_size=init_dynamic_buffer_size(Opts),
 		dynamic_buffer_moving_average=maps:get(dynamic_buffer_initial_average, Opts, 0.0)}, 0),
@@ -645,6 +648,7 @@ handler_call(State=#state{handler=Handler}, HandlerState,
 	catch Class:Reason:Stacktrace ->
 		websocket_send_close(State, {crash, Class, Reason}),
 		handler_terminate(State, HandlerState, {crash, Class, Reason}),
+		maybe_linger(State, {crash, Class, Reason}),
 		erlang:raise(Class, Reason, Stacktrace)
 	end.
 
@@ -773,6 +777,7 @@ frame(Frame, #state{extensions=Extensions}) ->
 -spec terminate(#state{}, any(), terminate_reason()) -> no_return().
 terminate(State=#state{shutdown_reason=Shutdown}, HandlerState, Reason) ->
 	handler_terminate(State, HandlerState, Reason),
+	maybe_linger(State, Reason),
 	case Shutdown of
 		normal -> exit(normal);
 		_ -> exit({shutdown, Shutdown})
@@ -781,18 +786,142 @@ terminate(State=#state{shutdown_reason=Shutdown}, HandlerState, Reason) ->
 handler_terminate(#state{handler=Handler, req=Req}, HandlerState, Reason) ->
 	cowboy_handler:terminate(Reason, Req, HandlerState, Handler).
 
+%% When we close the connection while the client is still sending,
+%% for example in the middle of a frame that exceeds max_frame_size,
+%% the unread data makes the operating system reset the connection
+%% and the client may never receive our close frame. We therefore
+%% linger after sending a close frame of our own, the same way
+%% cowboy_http does when closing the connection. We do not linger
+%% when the client initiated the closing handshake or the connection
+%% is already gone. HTTP/2 and HTTP/3 connections are not ours to
+%% close.
+maybe_linger(#state{transport={data_delivery, _}}, _) ->
+	ok;
+maybe_linger(State, Reason) ->
+	case Reason of
+		stop -> terminate_linger(State);
+		timeout -> terminate_linger(State);
+		{error, badframe} -> terminate_linger(State);
+		{error, badencoding} -> terminate_linger(State);
+		{error, badsize} -> terminate_linger(State);
+		{crash, _, _} -> terminate_linger(State);
+		_ -> ok
+	end.
+
+terminate_linger(State=#state{socket=Socket, transport=Transport,
+		linger_timeout=LingerTimeout}) ->
+	case Transport:shutdown(Socket, write) of
+		ok ->
+			%% Release the socket on process exit. See erlang/otp#9529.
+			_ = Transport:setopts(Socket, [{linger, {true, 0}}]),
+			case LingerTimeout of
+				0 ->
+					ok;
+				infinity ->
+					terminate_linger_before_loop(State, undefined);
+				Timeout ->
+					TimerRef = erlang:start_timer(Timeout, self(), linger_timeout),
+					terminate_linger_before_loop(State, TimerRef)
+			end;
+		{error, _} ->
+			ok
+	end.
+
+%% The handler may have disabled active mode; we read and
+%% discard everything regardless.
+terminate_linger_before_loop(State=#state{socket=Socket, transport=Transport,
+		opts=Opts}, TimerRef) ->
+	case Transport:setopts(Socket, [{active, maps:get(active_n, Opts, 1)}]) of
+		ok ->
+			terminate_linger_loop(State, TimerRef);
+		{error, _} ->
+			ok
+	end.
+
+%% State of the linger loop when handling system messages.
+-type linger_misc() :: {linger, #state{}, reference() | undefined}.
+
+terminate_linger_loop(State=#state{parent=Parent, socket=Socket,
+		messages=Messages}, TimerRef) ->
+	receive
+		{OK, Socket, _} when OK =:= element(1, Messages) ->
+			terminate_linger_loop(State, TimerRef);
+		{Closed, Socket} when Closed =:= element(2, Messages) ->
+			ok;
+		{Error, Socket, _} when Error =:= element(3, Messages) ->
+			ok;
+		{Passive, Socket} when Passive =:= element(4, Messages);
+				%% Hardcoded for compatibility with Ranch 1.x.
+				Passive =:= tcp_passive; Passive =:= ssl_passive ->
+			terminate_linger_before_loop(State, TimerRef);
+		{timeout, TimerRef, linger_timeout} ->
+			terminate_linger_timeout(State);
+		{timeout, TimerRef, {send_timeout, Deadline}} ->
+			terminate_send_timeout(State, Deadline);
+		{'EXIT', Parent, _} ->
+			ok;
+		{system, From, Request} ->
+			sys:handle_system_msg(Request, From, Parent, ?MODULE, [],
+				{linger, State, TimerRef});
+		_ ->
+			terminate_linger_loop(State, TimerRef)
+	end.
+
+%% See cowboy_http:terminate_linger_timeout/2 for why we wait
+%% for the send queue to drain before disabling linger.
+terminate_linger_timeout(State=#state{socket=Socket, transport=Transport}) ->
+	case Transport:getopts(Socket, [send_timeout]) of
+		{ok, [{send_timeout, infinity}]} ->
+			terminate_send_timeout(State, infinity);
+		{ok, [{send_timeout, SendTimeout}]} ->
+			terminate_send_timeout(State,
+				erlang:monotonic_time(millisecond) + SendTimeout);
+		_ ->
+			ok
+	end.
+
+terminate_send_timeout(State=#state{socket=Socket, transport=Transport},
+		Deadline) ->
+	case Transport:getstat(Socket, [send_pend]) of
+		{ok, [{send_pend, 0}]} ->
+			_ = Transport:setopts(Socket, [{linger, {false, 0}}]),
+			ok;
+		%% The socket backend does not report send_pend.
+		{ok, []} ->
+			_ = Transport:setopts(Socket, [{linger, {false, 0}}]),
+			ok;
+		{ok, [{send_pend, _}]} ->
+			Now = erlang:monotonic_time(millisecond),
+			if
+				Deadline =:= infinity; Now < Deadline ->
+					TimerRef = erlang:start_timer(100, self(), {send_timeout, Deadline}),
+					terminate_linger_loop(State, TimerRef);
+				true ->
+					ok
+			end;
+		_ ->
+			ok
+	end.
+
 %% System callbacks.
 
--spec system_continue(_, _, {#state{}, any(), parse_state()}) -> no_return().
+-spec system_continue(_, _, {#state{}, any(), parse_state()} | linger_misc())
+	-> ok | no_return().
+system_continue(_, _, {linger, State, TimerRef}) ->
+	terminate_linger_loop(State, TimerRef);
 system_continue(_, _, {State, HandlerState, ParseState}) ->
 	loop(State, HandlerState, ParseState).
 
--spec system_terminate(any(), _, _, {#state{}, any(), parse_state()}) -> no_return().
+-spec system_terminate(any(), _, _, {#state{}, any(), parse_state()} | linger_misc())
+	-> no_return().
+system_terminate(Reason0, _, _, {linger, _, _}) ->
+	Reason = {stop, {exit, Reason0}, 'sys:terminate/2,3 was called.'},
+	exit({shutdown, Reason});
 system_terminate(Reason, _, _, {State, HandlerState, _}) ->
 	%% @todo We should exit gracefully, if possible.
 	terminate(State, HandlerState, Reason).
 
 -spec system_code_change(Misc, _, _, _)
-	-> {ok, Misc} when Misc::{#state{}, any(), parse_state()}.
+	-> {ok, Misc} when Misc::{#state{}, any(), parse_state()} | linger_misc().
 system_code_change(Misc, _, _, _) ->
 	{ok, Misc}.

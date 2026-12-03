@@ -580,6 +580,26 @@ ws_max_frame_size_intermediate_fragment_close(Config) ->
 	{error, closed} = gen_tcp:recv(Socket, 0, 6000),
 	ok.
 
+ws_max_frame_size_close_unread_payload(Config) ->
+	doc("Server delivers the close frame when it refuses a frame "
+		"whose payload is still being sent."),
+	%% max_frame_size is set to 8 bytes in ws_max_frame_size.
+	%% The server refuses the frame on its header and closes the
+	%% connection while most of the payload is still in flight.
+	%% Without a lingering close, the unread data makes the operating
+	%% system reset the connection and the close frame may be lost.
+	{ok, Socket, _} = do_handshake("/ws_max_frame_size", Config),
+	ok = inet:setopts(Socket, [{show_econnreset, true}]),
+	Len = 8000000,
+	ok = gen_tcp:send(Socket, << 1:1, 0:3, 2:4, 1:1, 127:7, Len:64, 0:32 >>),
+	Chunk = binary:copy(<<0>>, 65536),
+	Sends = [gen_tcp:send(Socket, Chunk) || _ <- lists:seq(1, Len div 65536)],
+	ok = gen_tcp:send(Socket, binary:copy(<<0>>, Len rem 65536)),
+	[ok] = lists:usort(Sends),
+	{ok, << 1:1, 0:3, 8:4, 0:1, 2:7, 1009:16 >>} = gen_tcp:recv(Socket, 4, 6000),
+	{error, closed} = gen_tcp:recv(Socket, 0, 6000),
+	ok.
+
 ws_ping(Config) ->
 	doc("Server initiated pings can receive a pong in response."),
 	{ok, Socket, _} = do_handshake("/ws_ping", Config),

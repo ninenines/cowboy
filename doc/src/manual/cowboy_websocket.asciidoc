@@ -325,6 +325,10 @@ normal circumstances if necessary.
 
 == Changelog
 
+* *2.22*: When Cowboy closes an HTTP/1.1 Websocket connection after
+  sending its own close frame, it now lingers for the connection's
+  `linger_timeout` and discards the data the client is still sending,
+  so that the client receives the close frame instead of a TCP reset.
 * *2.22*: The `data_delivery_n` option was added.
 * *2.17*: The `max_frame_size` option now defaults to 1MB.
 * *2.14*: The `data_delivery` and `data_delivery_flow` options

@@ -147,6 +147,10 @@ This also applies when the listener is stopped, in which case
 the connection process may get killed once the Ranch `shutdown`
 timeout expires.
 +
+This option also applies when Cowboy closes a Websocket connection
+over HTTP/1.1 after sending its own close frame, for example when a
+frame exceeds the `max_frame_size` Websocket option.
++
 When the linger timeout is 0 the connection is closed immediately
 and queued data is discarded.
 
@@ -236,6 +240,8 @@ Ordered list of stream handlers that will handle all stream events.
 
 == Changelog
 
+* *2.22*: The `linger_timeout` option now also applies to Websocket
+  connections over HTTP/1.1 that Cowboy closes.
 * *2.22*: The `linger_timeout` option may now be exceeded by up
   to the socket's `send_timeout` while data is still queued for
   sending.
