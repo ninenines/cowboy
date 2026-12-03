@@ -149,31 +149,208 @@ idle_timeout_infinity(Config) ->
 		cowboy:stop_listener(?FUNCTION_NAME)
 	end.
 
-idle_timeout_reset_on_data(Config) ->
-	doc("Terminate when the idle timeout is reached."),
+idle_timeout_ping_without_request(Config) ->
+	doc("PING frames do not postpone the idle timeout "
+		"when no request is in progress."),
 	ProtoOpts = #{
 		env => #{dispatch => init_dispatch(Config)},
+		idle_timeout => 3000
+	},
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}], ProtoOpts),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		%% No request is in progress. Close is about 3300ms from the
+		%% handshake. The last PING is earlier, so a reset on it misses
+		%% this deadline.
+		T0 = erlang:monotonic_time(millisecond),
+		timer:sleep(800),
+		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
+		{ok, <<_:24, 6:8, _:8, _:32, _:64>>} = gen_tcp:recv(Socket, 17, 1000),
+		timer:sleep(800),
+		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
+		{ok, <<_:24, 6:8, _:8, _:32, _:64>>} = gen_tcp:recv(Socket, 17, 1000),
+		Wait = 4200 - (erlang:monotonic_time(millisecond) - T0),
+		true = Wait > 0,
+		{ok, <<_:24, 7:8, _:72, 0:32>>} = gen_tcp:recv(Socket, 17, Wait),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_continuation_without_request(Config) ->
+	doc("An unfinished header block does not postpone the idle timeout."),
+	ProtoOpts = #{
+		env => #{dispatch => init_dispatch(Config)},
+		idle_timeout => 3000
+	},
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}], ProtoOpts),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		%% HEADERS without END_HEADERS. The stream does not exist yet.
+		%% Close is about 3300ms from the handshake. The last frame is
+		%% earlier, so a reset on it misses this deadline.
+		T0 = erlang:monotonic_time(millisecond),
+		ok = gen_tcp:send(Socket, <<0:24, 1:8, 0:9, 1:31>>),
+		ok = gen_tcp:send(Socket, <<1:24, 9:8, 0:9, 1:31, 0>>),
+		timer:sleep(800),
+		ok = gen_tcp:send(Socket, <<1:24, 9:8, 0:9, 1:31, 0>>),
+		timer:sleep(800),
+		ok = gen_tcp:send(Socket, <<1:24, 9:8, 0:9, 1:31, 0>>),
+		Wait = 4200 - (erlang:monotonic_time(millisecond) - T0),
+		true = Wait > 0,
+		{ok, <<_:24, 7:8, _:72, 0:32>>} = gen_tcp:recv(Socket, 17, Wait),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_ping_after_request(Config) ->
+	doc("PING frames do not postpone the idle timeout "
+		"after the last request has ended."),
+	ProtoOpts = #{
+		env => #{dispatch => init_dispatch(Config)},
+		idle_timeout => 3000
+	},
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}], ProtoOpts),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		{Block, _} = cow_hpack:encode([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"http">>},
+			{<<":authority">>, <<"localhost">>},
+			{<<":path">>, <<"/">>}
+		]),
+		T0 = erlang:monotonic_time(millisecond),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, iolist_to_binary(Block))),
+		{ok, Resp} = gen_tcp:recv(Socket, 0, 1000),
+		{_, _} = binary:match(Resp, <<"Hello world!">>),
+		%% The response ended the stream. These PINGs must not keep it open.
+		%% The last PING is well before 3000ms, so a reset on it misses
+		%% the deadline below.
+		timer:sleep(800),
+		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
+		{ok, <<_:24, 6:8, _:8, _:32, _:64>>} = gen_tcp:recv(Socket, 17, 1000),
+		timer:sleep(800),
+		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
+		{ok, <<_:24, 6:8, _:8, _:32, _:64>>} = gen_tcp:recv(Socket, 17, 1000),
+		Wait = 4200 - (erlang:monotonic_time(millisecond) - T0),
+		true = Wait > 0,
+		{ok, <<_:24, 7:8, _:72, 0:32>>} = gen_tcp:recv(Socket, 17, Wait),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_reset_with_request(Config) ->
+	doc("Data received while a request is in progress postpones the idle timeout."),
+	Dispatch = cowboy_router:compile([{"localhost", [
+		{"/", loop_handler_timeout_h, []}
+	]}]),
+	ProtoOpts = #{
+		env => #{dispatch => Dispatch},
 		idle_timeout => 1000
 	},
 	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}], ProtoOpts),
 	Port = ranch:get_port(?FUNCTION_NAME),
 	try
 		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
-		%% We wait a little, send a PING, receive a PING ack.
-		{error, timeout} = gen_tcp:recv(Socket, 17, 500),
+		{Block, _} = cow_hpack:encode([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"http">>},
+			{<<":authority">>, <<"localhost">>},
+			{<<":path">>, <<"/">>}
+		]),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, iolist_to_binary(Block))),
+		%% The handler stays up for 6s. The second PING is before the
+		%% idle timeout. Its ack is read after that timeout, so the
+		%% connection stayed up only because the PING reset it.
 		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
-		{ok, <<8:24, 6:8, 0:7, 1:1, 0:96>>} = gen_tcp:recv(Socket, 17, 1000),
-		%% Again.
-		{error, timeout} = gen_tcp:recv(Socket, 17, 500),
+		timer:sleep(700),
+		{ok, <<_:24, 6:8, _:8, _:32, _:64>>} = gen_tcp:recv(Socket, 17, 1000),
 		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
-		{ok, <<8:24, 6:8, 0:7, 1:1, 0:96>>} = gen_tcp:recv(Socket, 17, 1000),
-		%% And one more time.
-		{error, timeout} = gen_tcp:recv(Socket, 17, 500),
-		ok = gen_tcp:send(Socket, cow_http2:ping(0)),
-		{ok, <<8:24, 6:8, 0:7, 1:1, 0:96>>} = gen_tcp:recv(Socket, 17, 1000),
-		%% The connection goes away soon after we stop sending data.
-		timer:sleep(1000),
-		{ok, << _:24, 7:8, _:72, 0:32 >>} = gen_tcp:recv(Socket, 17, 1000),
+		timer:sleep(600),
+		{ok, <<_:24, 6:8, _:8, _:32, _:64>>} = gen_tcp:recv(Socket, 17, 1000),
+		{error, timeout} = gen_tcp:recv(Socket, 17, 200),
+		{ok, <<_:24, 7:8, _:72, 0:32>>} = gen_tcp:recv(Socket, 17, 2000),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_request_resets(Config) ->
+	doc("Receiving a request resets an idle timeout that was already running."),
+	ProtoOpts = #{
+		env => #{dispatch => init_dispatch(Config)},
+		idle_timeout => 4000
+	},
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}], ProtoOpts),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		%% Most of the idle timeout has elapsed. The request must
+		%% start a new period: the connection is still up well after
+		%% the time that was left, then closes once that period ends.
+		timer:sleep(3000),
+		{Block, _} = cow_hpack:encode([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"http">>},
+			{<<":authority">>, <<"localhost">>},
+			{<<":path">>, <<"/">>}
+		]),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, iolist_to_binary(Block))),
+		timer:sleep(2500),
+		{ok, Resp} = gen_tcp:recv(Socket, 0, 1000),
+		{_, _} = binary:match(Resp, <<"Hello world!">>),
+		{ok, <<_:24, 7:8, _:72, 0:32>>} = gen_tcp:recv(Socket, 17, 3000),
+		gen_tcp:close(Socket)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+idle_timeout_push_does_not_reset(Config) ->
+	doc("A server push does not reset the idle timeout."),
+	Dispatch = cowboy_router:compile([{"localhost", [
+		{"/", loop_handler_push_h, []}
+	]}]),
+	%% 3000ms idle period. The handler pushes at 2000ms.
+	%% Restarting the timer there would keep the connection
+	%% open past the deadline below.
+	ProtoOpts = #{
+		env => #{dispatch => Dispatch},
+		idle_timeout => 3000
+	},
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, [{port, 0}], ProtoOpts),
+	Port = ranch:get_port(?FUNCTION_NAME),
+	try
+		{ok, Socket, _} = do_handshake([{port, Port}|Config]),
+		{Block, _} = cow_hpack:encode([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"http">>},
+			{<<":authority">>, <<"localhost">>},
+			{<<":path">>, <<"/">>}
+		]),
+		%% Close is about 3300ms. The push is at 2000ms, so a reset
+		%% there would close about 5300ms. Read the push before the
+		%% close, then the GOAWAY before a reset would close.
+		T0 = erlang:monotonic_time(millisecond),
+		ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, iolist_to_binary(Block))),
+		PushAt = 2500 - (erlang:monotonic_time(millisecond) - T0),
+		true = PushAt > 0,
+		timer:sleep(PushAt),
+		%% PUSH_PROMISE, then the pushed 404. A connection that dies
+		%% before the push fails the first match.
+		{ok, <<PromiseLen:24>>} = gen_tcp:recv(Socket, 3, 1000),
+		{ok, <<5:8, _:8, _:32, _:PromiseLen/binary>>}
+			= gen_tcp:recv(Socket, 6 + PromiseLen, 1000),
+		{ok, <<HeadersLen:24>>} = gen_tcp:recv(Socket, 3, 1000),
+		{ok, <<1:8, _:8, _:32, _:HeadersLen/binary>>}
+			= gen_tcp:recv(Socket, 6 + HeadersLen, 1000),
+		Wait = 4200 - (erlang:monotonic_time(millisecond) - T0),
+		true = Wait > 0,
+		{ok, <<_:24, 7:8, _:72, 0:32>>} = gen_tcp:recv(Socket, 17, Wait),
 		gen_tcp:close(Socket)
 	after
 		cowboy:stop_listener(?FUNCTION_NAME)
