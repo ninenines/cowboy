@@ -140,7 +140,12 @@ Whether the connection process will hibernate automatically.
 
 idle_timeout (60000)::
 
-Time in ms with no data received before Cowboy closes the connection.
+Time in ms before Cowboy closes the connection.
++
+The timer is reset when a request stream is created, and when
+data is received while a stream exists. Frames received while
+no stream exists do not reset it. A header block that does not
+create a stream does not reset it either.
 
 inactivity_timeout (300000)::
 
@@ -349,6 +354,8 @@ too many `WINDOW_UPDATE` frames.
 
 == Changelog
 
+* *2.22*: Frames received while no request is in progress no longer
+  reset the `idle_timeout`.
 * *2.22*: The `linger_timeout` option may now be exceeded by up
   to the socket's `send_timeout` while data is still queued for
   sending.

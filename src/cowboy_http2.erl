@@ -319,8 +319,14 @@ loop(State=#state{parent=Parent, socket=Socket, transport=Transport,
 	receive
 		%% Socket messages.
 		{OK, Socket, Data} when OK =:= element(1, Messages) ->
-			State1 = maybe_resize_buffer(State, Data),
-			parse(State1#state{idle_timeout_num=0}, << Buffer/binary, Data/binary >>);
+			State1 = #state{streams=Streams} = maybe_resize_buffer(State, Data),
+			%% Frames received while no request is in progress must
+			%% not postpone the idle timeout. Creating a stream resets it.
+			State2 = case Streams =:= #{} of
+				true -> State1;
+				false -> State1#state{idle_timeout_num=0}
+			end,
+			parse(State2, << Buffer/binary, Data/binary >>);
 		{Closed, Socket} when Closed =:= element(2, Messages) ->
 			Reason = case State#state.http2_status of
 				closing -> {stop, closed, 'The client is going away.'};
@@ -523,9 +529,9 @@ window_changed(State=#state{socket=Socket, transport=Transport,
 %% if we were still waiting for a SETTINGS frame.
 maybe_ack(State=#state{http2_status=settings}, Frame) ->
 	maybe_ack(State#state{http2_status=connected}, Frame);
-%% We do not reset the idle timeout on send here because we are
-%% sending data as a consequence of receiving data, which means
-%% we already resetted the idle timeout.
+%% Do not reset the idle timeout here. Receiving the frame already
+%% did when a request is in progress. With no request, the ack must
+%% not keep the connection alive.
 maybe_ack(State=#state{socket=Socket, transport=Transport}, Frame) ->
 	case Frame of
 		{settings, _} ->
@@ -668,7 +674,14 @@ headers_to_map([{Name, Value}|Tail], Acc0) ->
 headers_frame(State=#state{opts=Opts, streams=Streams}, StreamID, Req) ->
 	try cowboy_stream:init(StreamID, Req, Opts) of
 		{Commands, StreamState} ->
-			commands(State#state{
+			%% The receive path does not restart the idle timeout
+			%% when no stream exists yet. This request does. A
+			%% push is added next to its parent and does not.
+			State1 = case Streams =:= #{} of
+				true -> State#state{idle_timeout_num=0};
+				false -> State
+			end,
+			commands(State1#state{
 				streams=Streams#{StreamID => #stream{
 					method=maps:get(method, Req),
 					state=StreamState}}},
