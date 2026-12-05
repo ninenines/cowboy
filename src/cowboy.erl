@@ -176,7 +176,8 @@ ensure_dynamic_buffer(TransOpts, #{dynamic_buffer := DynamicBuffer}) ->
 %% Dynamic buffer was not set; define default dynamic buffer
 %% only if 'buffer' size was not configured. In that case we
 %% set the 'buffer' size to the lowest value.
-ensure_dynamic_buffer(TransOpts=#{socket_opts := SocketOpts}, _) ->
+ensure_dynamic_buffer(TransOpts, _) ->
+	SocketOpts = maps:get(socket_opts, TransOpts, []),
 	case proplists:get_value(buffer, SocketOpts, undefined) of
 		undefined ->
 			{TransOpts#{socket_opts => add_socket_opt({buffer, 512}, SocketOpts)}, {512, 131072}};
