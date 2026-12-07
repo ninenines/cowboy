@@ -1,0 +1,93 @@
+[appendix]
+== Migrating from Cowboy 2.21 to 2.22
+
+Cowboy 2.22 is a maintenance release. It
+tightens HTTP parsing and improves Websocket
+data relay and connection shutdown.
+
+Cowboy 2.22 updates Cowlib to 2.23.0.
+Both applications must be updated as they
+both contain security fixes.
+
+Cowboy 2.22 requires Erlang/OTP 27.0 or greater.
+
+=== Features added
+
+* The Websocket option `data_delivery_n` was
+  added. It mirrors `{active,N}` for the
+  `relay` data delivery method.
+
+* The Websocket `relay` data delivery method
+  will now apply some backpressure when
+  send buffers are full.
+
+* Update Cowlib to 2.23.0.
+
+=== Optimisations
+
+* Finding the end of a line in the HTTP/1.1
+  parser has been optimised.
+
+=== Defense-in-depth
+
+* HTTP request path and query are now strictly
+  validated during initial parsing.
+
+* HTTP field names and values are now strictly
+  validated both during parsing requests and
+  building responses (with `invalid_response_headers`).
+
+* HTTP/1 response status given as `binary()`
+  is now strictly validated.
+
+* HTTP/2+ now reject multiple `host` fields,
+  and server push containing a `host` field.
+
+* HTTP/2+ now reject authority port outside
+  1..65535.
+
+* Multipart header names and values are now
+  strictly validated.
+
+=== Bugs fixed
+
+* When shutting down a connection the server
+  will now avoid closing the socket until the
+  data has been sent. The `linger_timeout`
+  may now be exceeded by up to the socket's
+  `send_timeout` while data remains queued.
+
+* The linger loop now handles system messages.
+
+* Potential incompatibility in multipart:
+  a backslash in a quoted `content-disposition`
+  parameter is an ordinary byte. A quoted
+  `content-type` parameter still uses the
+  RFC 2045 quoted-pair. Percent sequences
+  stay as written. This is to accomodate
+  differences between the multipart standard
+  and multipart usage in HTTP.
+
+* The Websocket `max_frame_size` check will
+  now apply earlier when permessage-deflate
+  is used.
+
+* Cleartext HTTP/2 upgrade with a body are
+  now ignored and answered with an HTTP/1.1
+  response.
+
+* HTTP/2 now resumes streams that were waiting
+  on the connection send buffer when queued
+  DATA is discarded and the buffer falls
+  under its maximum. This happens on a
+  reset, a peer `RST_STREAM`, or a rejected
+  header list. A stream that is still at or
+  over its own buffer maximum stays paused.
+
+* A leading `inet_backend` socket option
+  stays the first socket option when Cowboy
+  adds ALPN or the default `buffer` size.
+
+* Potential incompatibility: the HTTP/1.1
+  option `initial_stream_flow_size` must be
+  at least 1.

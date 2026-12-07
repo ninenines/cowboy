@@ -79,6 +79,8 @@ include::security_checklist.asciidoc[Security checklist]
 
 = Additional information
 
+include::migrating_from_2.21.asciidoc[Migrating from Cowboy 2.21 to 2.22]
+
 include::migrating_from_2.20.asciidoc[Migrating from Cowboy 2.20 to 2.21]
 
 include::migrating_from_2.19.asciidoc[Migrating from Cowboy 2.19 to 2.20]
