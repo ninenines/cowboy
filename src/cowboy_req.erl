@@ -104,7 +104,10 @@
 	timeout => timeout(),
 
 	%% Only used in read_{and_match_}urlencoded_body.
-	max_keys => non_neg_integer()
+	max_keys => non_neg_integer(),
+
+	%% Only used in read_part.
+	max_header_list_size => non_neg_integer()
 }.
 -export_type([read_body_opts/0]).
 
@@ -662,7 +665,8 @@ read_part(Req, Opts) ->
 	end.
 
 read_part(Buffer, Opts, Req=#{multipart := {Boundary, _}}) ->
-	try cow_multipart:parse_headers(Buffer, Boundary) of
+	HeaderOpts = maps:with([max_header_list_size], Opts),
+	try cow_multipart:parse_headers(Buffer, Boundary, HeaderOpts) of
 		more ->
 			read_part_more(Buffer, Opts, Req);
 		{more, Buffer2} ->
@@ -675,18 +679,18 @@ read_part(Buffer, Opts, Req=#{multipart := {Boundary, _}}) ->
 		%% Ignore epilogue.
 		{done, _} ->
 			{done, Req#{multipart => done}}
-	catch _:_:Stacktrace ->
-		erlang:raise(exit, {request_error, {multipart, headers},
-			'Malformed body; multipart expected.'
-		}, Stacktrace)
+	catch
+		error:limit_reached:Stacktrace ->
+			erlang:raise(exit, {request_error, {multipart, headers},
+				'Malformed body; multipart header block too large.'
+			}, Stacktrace);
+		_:_:Stacktrace ->
+			erlang:raise(exit, {request_error, {multipart, headers},
+				'Malformed body; multipart expected.'
+			}, Stacktrace)
 	end.
 
-%% We reject multipart header blocks that are twice the maximum
-%% size of the largest expected multipart header blocks.
-read_part_more(Buffer, _, _) when byte_size(Buffer) > 2048 ->
-	exit({request_error, {multipart, headers},
-		'Malformed body; multipart header block too large.'
-	});
+%% cow_multipart limits the bytes after the boundary.
 read_part_more(Buffer, Opts, Req0) ->
 	{Data, Req} = stream_multipart(Req0, Opts, headers),
 	read_part(<<Buffer/binary, Data/binary>>, Opts, Req).
@@ -720,10 +724,6 @@ read_part_body(Buffer, Opts, Req=#{multipart := {Boundary, _}}, Acc) ->
 					read_part_body(<<>>, Opts, Req2, << Acc/binary, Body/binary >>);
 				{ok, Body, Rest} ->
 					read_part_body(Rest, Opts, Req2, << Acc/binary, Body/binary >>);
-				done ->
-					{ok, Acc, Req2};
-				{done, Body} ->
-					{ok, << Acc/binary, Body/binary >>, Req2};
 				{done, Body, Rest} ->
 					{ok, << Acc/binary, Body/binary >>,
 						Req2#{multipart => {Boundary, Rest}}}

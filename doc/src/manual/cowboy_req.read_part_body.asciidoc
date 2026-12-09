@@ -35,8 +35,6 @@ Once a part has been read, it can not be read again.
 Once the body has been read, Cowboy sets the content-length
 header if it was not previously provided.
 
-// @todo Limit the maximum size of multipart headers.
-
 == Arguments
 
 Req::
