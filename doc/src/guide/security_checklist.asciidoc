@@ -57,6 +57,8 @@ vulnerable to memory exhaustion attacks:
 
 * `cowboy_req:read_part/1,2`: same as `cowboy_req:read_body/1,2`
   with the notable difference that the default length is 64KB.
+  A too large `max_header_list_size` will result in the part
+  header block accumulating in memory until the limit is reached.
 
 * `cowboy_req:read_part_body/1,2`: same as `cowboy_req:read_body/1,2`.
 

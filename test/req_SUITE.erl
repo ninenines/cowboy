@@ -821,15 +821,96 @@ multipart_error_headers_nul_filename(Config) ->
 multipart_error_headers_too_large(Config) ->
 	doc("Multipart request body with part headers larger than 2048 bytes."),
 	ReqBody = [
-		%% We use a very large header size because we are testing on
-		%% localhost (large socket buffers) and this is a soft limit
-		%% (we parse if we have the data in buffers already).
 		"--deadbeef\r\ncontent-type: ", binary:copy(<<"a">>, 100000), "\r\n\r\nbody\r\n",
 		"--deadbeef--"
 	],
 	{400, _} = do_body_error("POST", "/multipart", [
 		{<<"content-type">>, <<"multipart/mixed; boundary=deadbeef">>}
 	], ReqBody, Config),
+	ok.
+
+%% \r\nn:  is 5 bytes and \r\n\r\n is 4, so 2039 value bytes is 2048
+%% after the boundary. The large body leaves that block already buffered.
+multipart_headers_after_large_body(Config) ->
+	doc("A finished part header block inside 2048 bytes after a large body."),
+	Body = binary:copy(<<"a">>, 70000),
+	Value = binary:copy(<<"b">>, 2039),
+	ReqBody = [
+		"--deadbeef\r\ncontent-type: text/plain\r\n\r\n", Body, "\r\n"
+		"--deadbeef\r\nn: ", Value, "\r\n"
+		"\r\nbody\r\n"
+		"--deadbeef--"
+	],
+	RespBody = do_body("POST", "/multipart", [
+		{<<"content-type">>, <<"multipart/mixed; boundary=deadbeef">>}
+	], ReqBody, Config),
+	[
+		{#{<<"content-type">> := <<"text/plain">>}, Body},
+		{#{<<"n">> := Value}, <<"body">>}
+	] = binary_to_term(RespBody),
+	ok.
+
+multipart_error_headers_after_large_body(Config) ->
+	doc("A 2049-byte part header block after a large body. The final LF is outside the limit."),
+	ReqBody = [
+		"--deadbeef\r\ncontent-type: text/plain\r\n\r\n",
+		binary:copy(<<"a">>, 70000), "\r\n"
+		"--deadbeef\r\nn: ", binary:copy(<<"b">>, 2040), "\r\n"
+		"\r\nbody\r\n"
+		"--deadbeef--"
+	],
+	{400, _} = do_body_error("POST", "/multipart", [
+		{<<"content-type">>, <<"multipart/mixed; boundary=deadbeef">>}
+	], ReqBody, Config),
+	ok.
+
+%% After the boundary token the block is 2047 bytes. The final LF
+%% would be byte 2048, still inside the limit.
+multipart_headers_split(Config) ->
+	doc("A part header block is accepted when the read stops before the final LF."),
+	ConnPid = gun_open(Config),
+	Value = binary:copy(<<"b">>, 2039),
+	Head = <<"--deadbeef\r\nn: ", Value/binary, "\r\n\r">>,
+	Rest = <<"\nbody\r\n--deadbeef--">>,
+	Ref = gun:headers(ConnPid, "POST", "/multipart/header_list_size_split", [
+		{<<"content-type">>, <<"multipart/mixed; boundary=deadbeef">>},
+		{<<"content-length">>, integer_to_binary(byte_size(Head) + byte_size(Rest))}
+	]),
+	gun:data(ConnPid, Ref, nofin, Head),
+	case gun:await(ConnPid, Ref, 1000) of
+		{response, _, Status, _} ->
+			gun:close(ConnPid),
+			error({rejected, Status});
+		{error, timeout} ->
+			gun:data(ConnPid, Ref, fin, Rest),
+			{response, IsFin, 200, RespHeaders} = gun:await(ConnPid, Ref, infinity),
+			{ok, RespBody} = case IsFin of
+				nofin -> gun:await_body(ConnPid, Ref, infinity);
+				fin -> {ok, <<>>}
+			end,
+			gun:close(ConnPid),
+			[{#{<<"n">> := Value}, <<"body">>}]
+				= binary_to_term(do_decode(RespHeaders, RespBody)),
+			ok
+	end.
+
+multipart_header_list_size(Config) ->
+	doc("max_header_list_size can be raised."),
+	Value = binary:copy(<<"b">>, 2043),
+	ReqBody = [
+		"--deadbeef\r\ncontent-type: text/plain\r\n\r\n",
+		binary:copy(<<"a">>, 70000), "\r\n"
+		"--deadbeef\r\nn: ", Value, "\r\n"
+		"\r\nbody\r\n"
+		"--deadbeef--"
+	],
+	RespBody = do_body("POST", "/multipart/header_list_size", [
+		{<<"content-type">>, <<"multipart/mixed; boundary=deadbeef">>}
+	], ReqBody, Config),
+	[
+		{#{<<"content-type">> := <<"text/plain">>}, _},
+		{#{<<"n">> := Value}, <<"body">>}
+	] = binary_to_term(RespBody),
 	ok.
 
 multipart_error_no_final_boundary(Config) ->

@@ -9,7 +9,9 @@ init(Req0, State) ->
 		undefined -> acc_multipart(Req0, []);
 		<<"skip_body">> -> skip_body_multipart(Req0, []);
 		<<"read_part2">> -> read_part2_multipart(Req0, []);
-		<<"read_part_body2">> -> read_part_body2_multipart(Req0, [])
+		<<"read_part_body2">> -> read_part_body2_multipart(Req0, []);
+		<<"header_list_size">> -> header_list_size_multipart(Req0, []);
+		<<"header_list_size_split">> -> header_list_size_split_multipart(Req0, [])
 	end,
 	{ok, cowboy_req:reply(200, #{}, term_to_binary(Result), Req), State}.
 
@@ -52,6 +54,25 @@ read_part_body2_multipart(Req0, Acc) ->
 		{ok, Headers, Req1} ->
 			{ok, Body, Req} = stream_body2(Req1, <<>>),
 			acc_multipart(Req, [{Headers, Body}|Acc]);
+		{done, Req} ->
+			{lists:reverse(Acc), Req}
+	end.
+
+header_list_size_multipart(Req0, Acc) ->
+	case cowboy_req:read_part(Req0, #{length => 64000, period => 5000,
+			max_header_list_size => 4096}) of
+		{ok, Headers, Req1} ->
+			{ok, Body, Req} = stream_body(Req1, <<>>),
+			header_list_size_multipart(Req, [{Headers, Body}|Acc]);
+		{done, Req} ->
+			{lists:reverse(Acc), Req}
+	end.
+
+header_list_size_split_multipart(Req0, Acc) ->
+	case cowboy_req:read_part(Req0, #{length => 1, period => 5000}) of
+		{ok, Headers, Req1} ->
+			{ok, Body, Req} = stream_body(Req1, <<>>),
+			header_list_size_split_multipart(Req, [{Headers, Body}|Acc]);
 		{done, Req} ->
 			{lists:reverse(Acc), Req}
 	end.
