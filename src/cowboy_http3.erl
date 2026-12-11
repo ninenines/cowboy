@@ -938,16 +938,30 @@ relay_command(State, StreamID, {data, IsFin, Data, Ref}) ->
 	%% send buffer to withhold this ack for.
 	Pid ! {'$cowboy_relay_data', {self(), StreamID}, {ack, Ref}},
 	State1;
-%% @todo This part will not work as the setopt function isn't available.
-%% @todo We may want to optionally make it available if the underlying backend supports it.
-relay_command(State=#state{backend=QuicBackend, conn=Conn}, StreamID, active) ->
-	ok = maybe_socket_error(State,
-		QuicBackend:setopt(Conn, StreamID, active, true)),
-	State;
-relay_command(State=#state{backend=QuicBackend, conn=Conn}, StreamID, passive) ->
-	ok = maybe_socket_error(State,
-		QuicBackend:setopt(Conn, StreamID, active, false)),
-	State.
+relay_command(State, StreamID, active) ->
+	relay_set_active(State, StreamID, true);
+relay_command(State, StreamID, passive) ->
+	relay_set_active(State, StreamID, false).
+
+%% The command may already be in the mailbox when the stream finishes.
+%% unknown_stream is that race after QUIC has reclaimed the stream.
+relay_set_active(State=#state{streams=Streams, backend=QuicBackend, conn=Conn},
+		StreamID, Active) ->
+	case Streams of
+		#{StreamID := #stream{status={relaying, _, _}}} ->
+			case QuicBackend:set_active(Conn, StreamID, Active) of
+				ok ->
+					ok;
+				{error, unknown_stream} ->
+					ok;
+				Error ->
+					ok = maybe_socket_error(State, Error)
+			end,
+			State;
+		%% The stream may already be gone.
+		_ ->
+			State
+	end.
 
 %% We mark the stream as being a WebTransport stream
 %% and then continue parsing the data as a WebTransport
