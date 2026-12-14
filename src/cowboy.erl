@@ -92,7 +92,7 @@ start_quic(Ref, QuicOpts0, ProtoOpts0) ->
 	{QuicOpts1, ConnectionType} = ensure_connection_type(QuicOpts0),
 	QuicOpts = QuicOpts1#{
 		alpn => [<<"h3">>],
-		backend => corral_quicer
+		backend => maps:get(backend, QuicOpts1, corral_quicer)
 	},
 	ProtoOpts = ProtoOpts0#{
 		connection_type => ConnectionType

@@ -15,6 +15,8 @@
 -module(cowboy_quic).
 %% @todo -behavior(corral_protocol).
 
+-ifdef(CORRAL).
+
 -export([start_link/4]).
 -export([connection_process/5]).
 
@@ -39,3 +41,5 @@ connection_process(Parent, Ref, QuicBackend, Conn, Opts) ->
 		supervisor -> process_flag(trap_exit, true)
 	end,
 	cowboy_http3:init(Parent, Ref, QuicBackend, Conn, Opts).
+
+-endif.

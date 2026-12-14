@@ -49,6 +49,18 @@ init_routes(_) -> [
 
 %% Starting HTTP/3 for "https" URIs.
 
+quic_backend(Config) ->
+	doc("start_quic keeps the backend the caller set."),
+	Ref = ?FUNCTION_NAME,
+	try
+		cowboy_test:init_http3(Ref, #{backend => corral_quic}, #{
+			env => #{dispatch => cowboy_router:compile(init_routes(Config))}
+		}, Config),
+		corral_quic = corral_ets:get_backend(Ref)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
 alpn(Config) ->
 	doc("Successful ALPN negotiation. (RFC9114 3.1)"),
 	{ok, Conn} = quicer:connect("localhost", config(port, Config),

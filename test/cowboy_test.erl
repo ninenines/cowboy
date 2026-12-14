@@ -39,12 +39,15 @@ init_http2(Ref, ProtoOpts, Config) ->
 
 %% @todo This will probably require QuicOpts as argument.
 init_http3(Ref, ProtoOpts, Config) ->
+	init_http3(Ref, #{}, ProtoOpts, Config).
+
+init_http3(Ref, QuicOpts0, ProtoOpts, Config) ->
 	%% @todo Corral does not currently support non-file cert/key,
 	%%       so we use quicer test certificates for now.
 	%% @todo We will want to setup cacerts as well in the client.
 	DataDir = filename:dirname(filename:dirname(config(data_dir, Config)))
 		++ "/rfc9114_SUITE_data",
-	QuicOpts = #{
+	QuicOpts = QuicOpts0#{
 		certfile => DataDir ++ "/server.pem",
 		keyfile => DataDir ++ "/server.key"
 	},

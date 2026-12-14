@@ -22,7 +22,7 @@ jobs:
     uses: ninenines/ci.erlang.mk/.github/workflows/ci.yaml@master
 
   dialyzer-no-quicer:
-    name: Check / Dialyzer (without CORRAL)
+    name: Check / Dialyzer (without CORRAL_DEPS)
     runs-on: ubuntu-latest
     steps:
 
@@ -34,7 +34,7 @@ jobs:
       with:
         otp-version: '> 0'
 
-    - name: Run Dialyzer (without CORRAL)
+    - name: Run Dialyzer (without CORRAL_DEPS)
       run: make dialyze CORRAL_DEPS=
 
   examples:
