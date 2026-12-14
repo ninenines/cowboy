@@ -61,6 +61,25 @@ quic_backend(Config) ->
 		cowboy_test:stop_group(Ref)
 	end.
 
+datagram_default(Config) ->
+	doc("start_quic advertises max_datagram_frame_size 65535."),
+	Ref = ?FUNCTION_NAME,
+	try
+		Config1 = cowboy_test:init_http3(Ref, #{backend => corral_quic}, #{
+			env => #{dispatch => cowboy_router:compile(init_routes(Config))}
+		}, Config),
+		%% corral_quic listens on IPv4.
+		{ok, Conn} = corral_quic:connect({127,0,0,1}, config(port, Config1), #{
+			alpn => [<<"h3">>],
+			verify => none
+		}),
+		{ok, #{max_datagram_frame_size := 65535}} =
+			quic:get_peer_transport_params(Conn),
+		ok = corral_quic:close(Conn)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
 alpn(Config) ->
 	doc("Successful ALPN negotiation. (RFC9114 3.1)"),
 	{ok, Conn} = quicer:connect("localhost", config(port, Config),
