@@ -80,6 +80,111 @@ datagram_default(Config) ->
 		cowboy_test:stop_group(Ref)
 	end.
 
+datagram_error(Config) ->
+	doc("A datagram for a stream that does not exist is dropped. "
+		"A payload that cannot be parsed is H3_DATAGRAM_ERROR. (RFC9297 2.1)"),
+	%% Quarter Stream ID 0, and no such request. The connection stays usable.
+	#{conn := Conn1} = do_connect(Config),
+	{ok, _} = quicer:send_dgram(Conn1, <<0>>),
+	{ok, StreamRef} = quicer:start_stream(Conn1, #{}),
+	{ok, EncodedRequest, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>},
+		{<<"content-length">>, <<"0">>}
+	], 0, cow_qpack:init(encoder)),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedRequest)),
+		EncodedRequest
+	], ?QUIC_SEND_FLAG_FIN),
+	#{
+		headers := #{<<":status">> := <<"200">>},
+		body := <<"Hello world!">>
+	} = do_receive_response(StreamRef),
+	%% Payload too short to contain a Quarter Stream ID.
+	Ref = config(ref, Config),
+	{Ref, ConnsSup, supervisor, _} = lists:keyfind(Ref, 1,
+		supervisor:which_children(corral_sup)),
+	Before = lists:sort(supervisor:which_children(ConnsSup)),
+	#{conn := Conn2} = do_connect(Config),
+	[{_, Pid, _, _}] = lists:sort(supervisor:which_children(ConnsSup)) -- Before,
+	Monitor = monitor(process, Pid),
+	{ok, _} = quicer:send_dgram(Conn2, <<>>),
+	#{reason := h3_datagram_error} = do_wait_connection_closed(Conn2),
+	receive
+		{'DOWN', Monitor, process, Pid, _} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	Before = lists:sort(supervisor:which_children(ConnsSup)),
+	%% Quarter Stream ID above 2^60-1.
+	#{conn := Conn3} = do_connect(Config),
+	{ok, _} = quicer:send_dgram(Conn3, <<3:2, (1 bsl 60):62>>),
+	#{reason := h3_datagram_error} = do_wait_connection_closed(Conn3),
+	ok.
+
+datagram_request(Config) ->
+	doc("A datagram for a request with no datagram semantics aborts "
+		"that stream with H3_DATAGRAM_ERROR. (RFC9297 2)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedRequest, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/echo/read_body">>},
+		{<<"content-length">>, <<"1">>}
+	], 0, cow_qpack:init(encoder)),
+	Ref = config(ref, Config),
+	{Ref, ConnsSup, supervisor, _} = lists:keyfind(Ref, 1,
+		supervisor:which_children(corral_sup)),
+	[{_, Pid, _, _}] = supervisor:which_children(ConnsSup),
+	%% Send the datagram only after the method is known. The handler
+	%% then blocks in read_body, so the receive side stays open.
+	1 = erlang:trace(Pid, true, [call]),
+	1 = erlang:trace_pattern({cowboy_http3, headers_frame, 6}, true, [local]),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedRequest)),
+		EncodedRequest
+	]),
+	receive
+		{trace, Pid, call, {cowboy_http3, headers_frame, _}} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	erlang:trace(Pid, false, [call]),
+	erlang:trace_pattern({cowboy_http3, headers_frame, 6}, false, [local]),
+	{ok, StreamID} = quicer:get_stream_id(StreamRef),
+	{ok, _} = quicer:send_dgram(Conn, cow_http3:encode_int(StreamID div 4)),
+	#{reason := h3_datagram_error} = do_wait_stream_aborted(StreamRef),
+	ok.
+
+datagram_connect(Config) ->
+	doc("A datagram for a CONNECT that was not upgraded aborts "
+		"that stream with H3_DATAGRAM_ERROR. (RFC9297 2)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedRequest, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"CONNECT">>},
+		{<<":authority">>, <<"localhost">>}
+	], 0, cow_qpack:init(encoder)),
+	%% No FIN: the receive side stays open after the 501.
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedRequest)),
+		EncodedRequest
+	]),
+	#{headers := #{<<":status">> := <<"501">>}} = do_receive_response(StreamRef),
+	{ok, StreamID} = quicer:get_stream_id(StreamRef),
+	{ok, _} = quicer:send_dgram(Conn, cow_http3:encode_int(StreamID div 4)),
+	#{reason := h3_datagram_error} = do_wait_stream_aborted(StreamRef),
+	ok.
+
 alpn(Config) ->
 	doc("Successful ALPN negotiation. (RFC9114 3.1)"),
 	{ok, Conn} = quicer:connect("localhost", config(port, Config),

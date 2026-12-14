@@ -620,13 +620,60 @@ early_error(State0=#state{ref=Ref, opts=Opts, peer=Peer},
 %% Datagrams.
 
 parse_datagram(State, Data0) ->
-	{SessionID, Data} = cow_http3:parse_datagram(Data0),
-	case stream_get(State, SessionID) of
-		#stream{status={wt_session, _}} ->
-			webtransport_event(State, SessionID, {datagram, Data}),
-			loop(State);
-		_ ->
-			error(todo) %% @todo Might be a future WT session or an error.
+	case cow_http3:parse_datagram(Data0) of
+		more ->
+			terminate(State, {connection_error, h3_datagram_error,
+				'QUIC DATAGRAM payload is too short to contain a Quarter Stream ID. (RFC9297 2.1)'});
+		Error = {connection_error, _, _} ->
+			terminate(State, Error);
+		{SessionID, Data} ->
+			case stream_get(State, SessionID) of
+				#stream{status={wt_session, _}} ->
+					webtransport_event(State, SessionID, {datagram, Data}),
+					loop(State);
+				error ->
+					%% RFC9297 2.1. The stream has not been created yet.
+					loop(State);
+				%% A WebTransport stream is not the session the datagram
+				%% is associated with.
+				#stream{status={wt_stream, _}} ->
+					loop(State);
+				Stream ->
+					loop(datagram_stream(State, Stream))
+			end
+	end.
+
+%% Drop a datagram when the receive side is already closed, the
+%% request headers are not in yet, or this may still become a
+%% WebTransport session. RFC9297 2 requires aborting any other request.
+datagram_stream(State=#state{http3_machine=HTTP3Machine},
+		Stream=#stream{id=StreamID}) ->
+	case cow_http3_machine:get_bidi_stream_remote_state(StreamID, HTTP3Machine) of
+		{ok, fin} ->
+			State;
+		{error, not_found} ->
+			State;
+		{ok, _} ->
+			case cow_http3_machine:get_bidi_stream_method(StreamID, HTTP3Machine) of
+				{ok, undefined} ->
+					State;
+				%% Optimistic WebTransport datagrams arrive before the
+				%% CONNECT response. Once a response was sent and this
+				%% is not a WebTransport session, the request has no
+				%% datagram semantics.
+				{ok, <<"CONNECT">>} ->
+					case cow_http3_machine:get_bidi_stream_local_state(
+							StreamID, HTTP3Machine) of
+						{ok, idle} ->
+							State;
+						_ ->
+							close_stream(State, Stream, {stream_error, h3_datagram_error,
+								'The request has no HTTP Datagram semantics. (RFC9297 2)'})
+					end;
+				{ok, _} ->
+					close_stream(State, Stream, {stream_error, h3_datagram_error,
+						'The request has no HTTP Datagram semantics. (RFC9297 2)'})
+			end
 	end.
 
 %% Erlang messages.
