@@ -27,10 +27,12 @@ all() ->
 
 groups() ->
 	Common = ct_helper:all(?MODULE)
-		-- [restart_gracefully, get_env, set_env, set_env_missing],
+		-- [restart_gracefully, get_env, set_env, set_env_missing,
+			start_clear_no_socket_opts],
 	[
 		{app, [], [restart_gracefully]},
-		{env, [parallel], [get_env, set_env, set_env_missing]}
+		{env, [parallel], [get_env, set_env, set_env_missing,
+			start_clear_no_socket_opts]}
 	|cowboy_test:common_groups(Common)].
 
 init_per_group(Name=app, Config) ->
@@ -147,6 +149,22 @@ set_env_missing(Config0) ->
 		ConnPid2 = gun_open(Config),
 		Ref2 = gun:get(ConnPid2, "/"),
 		{response, _, 400, _} = gun:await(ConnPid2, Ref2)
+	after
+		cowboy:stop_listener(?FUNCTION_NAME)
+	end.
+
+start_clear_no_socket_opts(Config0) ->
+	doc("Ensure a listener can be started when the optional socket_opts "
+		"transport option is missing."),
+	{ok, _} = cowboy:start_clear(?FUNCTION_NAME, #{}, #{
+		env => #{dispatch => init_dispatch(Config0)}
+	}),
+	try
+		Config = [{ref, ?FUNCTION_NAME}, {type, tcp}, {protocol, http},
+			{port, ranch:get_port(?FUNCTION_NAME)}, {opts, []}|Config0],
+		ConnPid = gun_open(Config),
+		Ref = gun:get(ConnPid, "/"),
+		{response, _, 200, _} = gun:await(ConnPid, Ref)
 	after
 		cowboy:stop_listener(?FUNCTION_NAME)
 	end.
