@@ -1832,6 +1832,103 @@ headers_compression_error(Config) ->
 	{ok, << _:24, 7:8, _:72, 9:32 >>} = gen_tcp:recv(Socket, 17, 6000),
 	ok.
 
+headers_reject_hpack_index_0(Config) ->
+	doc("An indexed representation with index 0 must be rejected "
+		"with a COMPRESSION_ERROR connection error. (RFC7541 6.1, RFC7540 4.3)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, [HeadersBlock, <<16#80>>])),
+	%% Receive a COMPRESSION_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 9:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+headers_reject_hpack_index_too_large(Config) ->
+	doc("An indexed representation with an index outside the tables must be rejected "
+		"with a COMPRESSION_ERROR connection error. (RFC7541 2.3.3, RFC7540 4.3)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	%% Index 70. The static table has 61 entries and the dynamic table is empty.
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, [HeadersBlock, <<16#c6>>])),
+	%% Receive a COMPRESSION_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 9:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+headers_reject_hpack_literal_index_too_large(Config) ->
+	doc("A literal representation with a name index outside the tables must be rejected "
+		"with a COMPRESSION_ERROR connection error. (RFC7541 2.3.3, RFC7540 4.3)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	%% Incremental indexing, name index 70.
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin,
+		[HeadersBlock, <<16#7f, 16#07, 16#00>>])),
+	%% Receive a COMPRESSION_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 9:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+headers_reject_table_update_after_headers(Config) ->
+	doc("A dynamic table size update after a header field must be rejected "
+		"with a COMPRESSION_ERROR connection error. (RFC7541 4.2, RFC7540 4.3)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, [HeadersBlock, <<16#21>>])),
+	%% Receive a COMPRESSION_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 9:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+headers_reject_huffman_padding_too_long(Config) ->
+	doc("Huffman padding longer than 7 bits must be rejected "
+		"with a COMPRESSION_ERROR connection error. (RFC7541 5.2, RFC7540 4.3)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	%% Literal without indexing, new name, Huffman padding longer than 7 bits.
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, [HeadersBlock,
+		<<16#00, 16#85, 16#f2, 16#b2, 16#4a, 16#84, 16#ff, 16#84, 16#49, 16#50, 16#9f, 16#ff>>])),
+	%% Receive a COMPRESSION_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 9:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+headers_reject_huffman_padding_not_eos(Config) ->
+	doc("Huffman padding that is not the EOS prefix must be rejected "
+		"with a COMPRESSION_ERROR connection error. (RFC7541 5.2, RFC7540 4.3)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	%% Literal without indexing, new name, padding of zeros.
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, [HeadersBlock,
+		<<16#00, 16#85, 16#f2, 16#b2, 16#4a, 16#84, 16#ff, 16#83, 16#49, 16#50, 16#90>>])),
+	%% Receive a COMPRESSION_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 9:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
 continuation_compression_error(Config) ->
 	doc("A decoding error in a CONTINUATION frame's header block must be rejected "
 		"with a COMPRESSION_ERROR connection error. (RFC7540 4.3, RFC7540 6.10)"),
@@ -1917,6 +2014,25 @@ idle_stream_accept_priority(Config) ->
 	{ok, << _:24, 1:8, _:40 >>} = gen_tcp:recv(Socket, 9, 6000),
 	ok.
 
+priority_idle_accept_lower_streamid(Config) ->
+	doc("A PRIORITY frame on an idle stream does not open that stream, "
+		"so a HEADERS frame with a lower stream identifier must be accepted. "
+		"(RFC7540 5.1, RFC7540 5.1.1)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a PRIORITY frame on a higher idle stream.
+	ok = gen_tcp:send(Socket, cow_http2:priority(3, shared, 0, 255)),
+	%% Send a HEADERS frame on a lower idle stream.
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, HeadersBlock)),
+	%% Receive a HEADERS frame as a response.
+	{ok, << _:24, 1:8, _:40 >>} = gen_tcp:recv(Socket, 9, 6000),
+	ok.
+
 idle_stream_reject_rst_stream(Config) ->
 	doc("RST_STREAM frames received on an idle stream must be rejected "
 		"with a PROTOCOL_ERROR connection error. (RFC7540 5.1)"),
@@ -1949,6 +2065,16 @@ idle_stream_reject_window_update(Config) ->
 	{ok, Socket} = do_handshake(Config),
 	%% Send a WINDOW_UPDATE frame on an idle stream.
 	ok = gen_tcp:send(Socket, cow_http2:window_update(1, 12345)),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+idle_stream_reject_continuation(Config) ->
+	doc("CONTINUATION frames received on an idle stream must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 5.1, RFC7540 6.10)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a CONTINUATION frame on an idle stream.
+	ok = gen_tcp:send(Socket, << 0:24, 9:8, 0:5, 1:1, 0:3, 1:31 >>),
 	%% Receive a PROTOCOL_ERROR connection error.
 	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
 	ok.
@@ -2072,6 +2198,27 @@ half_closed_remote_accept_window_update(Config) ->
 	{ok, << _:24, 1:8, _:40 >>} = gen_tcp:recv(Socket, 9, 6000),
 	ok.
 
+%% Unexpected CONTINUATION frames are a connection error of type
+%% PROTOCOL_ERROR regardless of the stream state. (RFC7540 6.10)
+half_closed_remote_reject_continuation(Config) ->
+	doc("CONTINUATION frames received on a half-closed (remote) stream must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 5.1, RFC7540 6.10)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a HEADERS frame with the FIN flag set.
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/long_polling">>}
+	]),
+	ok = gen_tcp:send(Socket, [
+		cow_http2:headers(1, fin, HeadersBlock),
+		<< 0:24, 9:8, 0:5, 1:1, 0:3, 1:31 >>
+	]),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
 %% We reject DATA frames sent on closed streams with a STREAM_CLOSED
 %% connection error regardless of how the stream was closed to simplify
 %% the implementation. This excludes the few frames we ignore from
@@ -2182,6 +2329,26 @@ rst_stream_closed_reject_window_update(Config) ->
 	ok = gen_tcp:send(Socket, cow_http2:window_update(1, 12345)),
 	%% Receive a STREAM_CLOSED stream error.
 	{ok, << _:24, 3:8, _:8, 1:32, 5:32 >>} = gen_tcp:recv(Socket, 13, 6000),
+	ok.
+
+rst_stream_closed_reject_continuation(Config) ->
+	doc("CONTINUATION frames received on a stream closed via RST_STREAM must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 5.1, RFC7540 6.10)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a HEADERS frame.
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/long_polling">>}
+	]),
+	ok = gen_tcp:send(Socket, [
+		cow_http2:headers(1, nofin, HeadersBlock),
+		cow_http2:rst_stream(1, cancel),
+		<< 0:24, 9:8, 0:5, 1:1, 0:3, 1:31 >>
+	]),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
 	ok.
 
 stream_closed_reject_data(Config) ->
@@ -2302,6 +2469,29 @@ stream_closed_accept_window_update(Config) ->
 	ok = gen_tcp:send(Socket, cow_http2:window_update(1, 12345)),
 	%% Receive nothing back.
 	{error, timeout} = gen_tcp:recv(Socket, 9, 6000),
+	ok.
+
+stream_closed_reject_continuation(Config) ->
+	doc("CONTINUATION frames received on a stream closed normally must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 5.1, RFC7540 6.10)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a HEADERS frame.
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, HeadersBlock)),
+	%% Receive the response.
+	{ok, << Length1:24, 1:8, _:40 >>} = gen_tcp:recv(Socket, 9, 6000),
+	{ok, _} = gen_tcp:recv(Socket, Length1, 6000),
+	{ok, << Length2:24, 0:8, _:40 >>} = gen_tcp:recv(Socket, 9, 6000),
+	{ok, _} = gen_tcp:recv(Socket, Length2, 6000),
+	%% Send a CONTINUATION frame on the now closed stream.
+	ok = gen_tcp:send(Socket, << 0:24, 9:8, 0:5, 1:1, 0:3, 1:31 >>),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
 	ok.
 
 %% @todo While we accept RST_STREAM and WINDOW_UPDATE for a short period
@@ -2539,6 +2729,17 @@ reject_self_dependent_stream_priority(Config) ->
 %   Endpoints SHOULD send a GOAWAY frame when ending a connection,
 %   providing that circumstances permit it.
 
+connection_error_closes_connection(Config) ->
+	doc("A connection error must be followed by closing the TCP connection. (RFC7540 5.4.1)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a PING frame with a non-zero stream identifier.
+	ok = gen_tcp:send(Socket, << 8:24, 6:8, 0:8, 0:1, 3:31, 0:64 >>),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	%% The TCP connection is closed after the GOAWAY frame.
+	{error, closed} = gen_tcp:recv(Socket, 0, 6000),
+	ok.
+
 %% (RFC7540 5.4.2)
 %   A RST_STREAM is the last frame that an endpoint can send on a stream.
 %   The peer that sends the RST_STREAM frame MUST be prepared to receive
@@ -2597,6 +2798,16 @@ continuation_with_extension_frame_interleaved_error(Config) ->
 %   respond with a connection error (Section 5.4.1) of type
 %   PROTOCOL_ERROR.
 
+data_reject_streamid_0(Config) ->
+	doc("DATA frames with a stream identifier of 0 must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 6.1)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a DATA frame on stream 0.
+	ok = gen_tcp:send(Socket, cow_http2:data(0, fin, <<"Hello">>)),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
 %% (RFC7540 6.2) HEADERS
 %   Padding:  Padding octets that contain no application semantic value.
 %      Padding octets MUST be set to zero when sending.  A receiver is
@@ -2618,11 +2829,66 @@ continuation_with_extension_frame_interleaved_error(Config) ->
 %   respond with a connection error (Section 5.4.1) of type
 %   PROTOCOL_ERROR.
 
+headers_accept_padding(Config) ->
+	doc("HEADERS frames with padding must be accepted. (RFC7540 6.2)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	Block = iolist_to_binary(HeadersBlock),
+	Len = byte_size(Block) + 9,
+	%% Pad Length 8 and eight padding octets. END_HEADERS and END_STREAM are set.
+	ok = gen_tcp:send(Socket, <<
+		Len:24, 1:8,
+		0:4, 1:1, 1:1, 0:1, 1:1,
+		0:1, 1:31,
+		8, Block/binary, 0:64
+	>>),
+	%% Receive a HEADERS frame as a response.
+	{ok, << _:24, 1:8, _:40 >>} = gen_tcp:recv(Socket, 9, 6000),
+	ok.
+
+headers_accept_priority(Config) ->
+	doc("HEADERS frames with priority must be accepted. (RFC7540 6.2)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	Block = iolist_to_binary(HeadersBlock),
+	Len = byte_size(Block) + 5,
+	%% Priority on stream 0, weight 256. END_HEADERS and END_STREAM are set.
+	ok = gen_tcp:send(Socket, <<
+		Len:24, 1:8,
+		0:2, 1:1, 0:2, 1:1, 0:1, 1:1,
+		0:1, 1:31,
+		0:1, 0:31, 255,
+		Block/binary
+	>>),
+	%% Receive a HEADERS frame as a response.
+	{ok, << _:24, 1:8, _:40 >>} = gen_tcp:recv(Socket, 9, 6000),
+	ok.
+
 %% (RFC7540 6.3) PRIORITY
 %   The PRIORITY frame always identifies a stream.  If a PRIORITY frame
 %   is received with a stream identifier of 0x0, the recipient MUST
 %   respond with a connection error (Section 5.4.1) of type
 %   PROTOCOL_ERROR.
+
+priority_reject_streamid_0(Config) ->
+	doc("PRIORITY frames with a stream identifier of 0 must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 6.3)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a PRIORITY frame on stream 0.
+	ok = gen_tcp:send(Socket, cow_http2:priority(0, shared, 0, 255)),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
 
 %% (RFC7540 6.4) RST_STREAM
 %   The RST_STREAM frame fully terminates the referenced stream and
@@ -2637,6 +2903,16 @@ continuation_with_extension_frame_interleaved_error(Config) ->
 %   frame is received with a stream identifier of 0x0, the recipient MUST
 %   treat this as a connection error (Section 5.4.1) of type
 %   PROTOCOL_ERROR.
+
+rst_stream_reject_streamid_0(Config) ->
+	doc("RST_STREAM frames with a stream identifier of 0 must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 6.4)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send an RST_STREAM frame on stream 0.
+	ok = gen_tcp:send(Socket, cow_http2:rst_stream(0, cancel)),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
 
 %% (RFC7540 6.5) SETTINGS
 %   A SETTINGS frame MUST be sent by both endpoints at the start of a
@@ -3013,6 +3289,51 @@ settings_max_frame_size_reject_too_large(Config) ->
 	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
 	ok.
 
+settings_enable_push_reject_not_0_or_1(Config) ->
+	doc("A SETTINGS_ENABLE_PUSH value other than 0 or 1 must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 6.5.2)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a SETTINGS frame with SETTINGS_ENABLE_PUSH set to 2.
+	ok = gen_tcp:send(Socket, << 6:24, 4:8, 0:40, 2:16, 2:32 >>),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+settings_ignore_unknown_identifier(Config) ->
+	doc("A SETTINGS frame with an unknown identifier must be ignored. (RFC7540 6.5.2)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a SETTINGS frame with an unknown identifier.
+	ok = gen_tcp:send(Socket, << 6:24, 4:8, 0:40, 16#ff:16, 1:32 >>),
+	%% Receive the SETTINGS ack.
+	{ok, << 0:24, 4:8, 1:8, 0:32 >>} = gen_tcp:recv(Socket, 9, 1000),
+	%% The connection is still up.
+	ok = gen_tcp:send(Socket, cow_http2:ping(0)),
+	{ok, << 8:24, 6:8, 0:7, 1:1, 0:96 >>} = gen_tcp:recv(Socket, 17, 1000),
+	ok.
+
+settings_initial_window_size_ordered(Config) ->
+	doc("When a SETTINGS frame contains more than one SETTINGS_INITIAL_WINDOW_SIZE, "
+		"the values must be applied in order. (RFC7540 6.5.3)"),
+	{ok, Socket} = do_handshake(Config),
+	%% 100 then 1. The stream opened afterwards uses the final value.
+	ok = gen_tcp:send(Socket, << 12:24, 4:8, 0:40, 4:16, 100:32, 4:16, 1:32 >>),
+	%% Receive the SETTINGS ack.
+	{ok, << 0:24, 4:8, 1:8, 0:32 >>} = gen_tcp:recv(Socket, 9, 1000),
+	%% Send a HEADERS frame.
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, HeadersBlock)),
+	%% Receive a response and a single byte of DATA.
+	{ok, << SkipLen:24, 1:8, _:8, 1:32 >>} = gen_tcp:recv(Socket, 9, 1000),
+	{ok, _} = gen_tcp:recv(Socket, SkipLen, 1000),
+	{ok, << 1:24, 0:8, 0:8, 1:32, "H" >>} = gen_tcp:recv(Socket, 10, 1000),
+	{error, timeout} = gen_tcp:recv(Socket, 9, 1000),
+	ok.
+
 %   SETTINGS_MAX_HEADER_LIST_SIZE (0x6):  This advisory setting informs a
 %      peer of the maximum size of header list that the sender is
 %      prepared to accept, in octets.  The value is based on the
@@ -3095,6 +3416,37 @@ client_settings_disable_push(Config) ->
 %   frame is received with a stream identifier field value other than
 %   0x0, the recipient MUST respond with a connection error
 %   (Section 5.4.1) of type PROTOCOL_ERROR.
+
+ping_echo_payload(Config) ->
+	doc("A PING frame must be acknowledged with the same payload. (RFC7540 6.7)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a PING frame with a non-zero payload.
+	ok = gen_tcp:send(Socket, cow_http2:ping(16#0102030405060708)),
+	%% Receive a PING ack with that payload.
+	{ok, << 8:24, 6:8, 0:7, 1:1, 0:32, 16#0102030405060708:64 >>}
+		= gen_tcp:recv(Socket, 17, 1000),
+	ok.
+
+ignore_ping_ack(Config) ->
+	doc("A PING frame with the ACK flag set must not be answered. (RFC7540 6.7)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a PING ack. Nothing is sent back.
+	ok = gen_tcp:send(Socket, cow_http2:ping_ack(16#0102030405060708)),
+	{error, timeout} = gen_tcp:recv(Socket, 17, 1000),
+	%% A PING without the ACK flag is still answered.
+	ok = gen_tcp:send(Socket, cow_http2:ping(1)),
+	{ok, << 8:24, 6:8, 0:7, 1:1, 0:32, 1:64 >>} = gen_tcp:recv(Socket, 17, 1000),
+	ok.
+
+ping_reject_streamid(Config) ->
+	doc("A PING frame with a stream identifier other than 0 must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 6.7)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a PING frame on stream 1.
+	ok = gen_tcp:send(Socket, << 8:24, 6:8, 0:8, 0:1, 1:31, 0:64 >>),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
 
 %% (RFC7540 6.8) GOAWAY
 % @todo GOAWAY frames have a reserved bit in the payload that must be ignored.
@@ -3401,6 +3753,37 @@ settings_initial_window_size_changes_negative(Config) ->
 	{ok, << 7:24, 0:8, 1:8, 1:32, " world!" >>} = gen_tcp:recv(Socket, 16, 1000),
 	ok.
 
+settings_initial_window_size_negative_window_update(Config) ->
+	doc("A flow-control window that became negative must not release data "
+		"until a WINDOW_UPDATE frame makes it positive. (RFC7540 6.9.2)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Set SETTINGS_INITIAL_WINDOW_SIZE to 3.
+	ok = gen_tcp:send(Socket, cow_http2:settings(#{initial_window_size => 3})),
+	%% Receive the SETTINGS ack.
+	{ok, << 0:24, 4:8, 1:8, 0:32 >>} = gen_tcp:recv(Socket, 9, 1000),
+	%% Send a HEADERS frame.
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	ok = gen_tcp:send(Socket, cow_http2:headers(1, fin, HeadersBlock)),
+	%% Receive a response with a single DATA frame of the initial size we set.
+	{ok, << SkipLen:24, 1:8, _:8, 1:32 >>} = gen_tcp:recv(Socket, 9, 1000),
+	{ok, _} = gen_tcp:recv(Socket, SkipLen, 1000),
+	{ok, << 3:24, 0:8, 0:8, 1:32, "Hel" >>} = gen_tcp:recv(Socket, 12, 1000),
+	{error, timeout} = gen_tcp:recv(Socket, 9, 1000),
+	%% Set SETTINGS_INITIAL_WINDOW_SIZE to 2 to make the stream's window negative.
+	ok = gen_tcp:send(Socket, cow_http2:settings(#{initial_window_size => 2})),
+	%% Receive the SETTINGS ack. No DATA frame follows.
+	{ok, << 0:24, 4:8, 1:8, 0:32 >>} = gen_tcp:recv(Socket, 9, 1000),
+	{error, timeout} = gen_tcp:recv(Socket, 9, 1000),
+	%% A WINDOW_UPDATE of 2 leaves one byte of window.
+	ok = gen_tcp:send(Socket, cow_http2:window_update(1, 2)),
+	{ok, << 1:24, 0:8, 0:8, 1:32, "l" >>} = gen_tcp:recv(Socket, 10, 1000),
+	ok.
+
 settings_initial_window_size_reject_overflow(Config) ->
 	doc("A SETTINGS_INITIAL_WINDOW_SIZE that causes a flow control window "
 		"to exceed 2^31-1 must be rejected with a FLOW_CONTROL_ERROR "
@@ -3432,10 +3815,120 @@ settings_initial_window_size_reject_overflow(Config) ->
 %   that observes violation of this rule MUST respond with a connection
 %   error (Section 5.4.1) of type PROTOCOL_ERROR.
 
+continuation_reject_streamid_0(Config) ->
+	doc("CONTINUATION frames with a stream identifier of 0 must be rejected "
+		"with a PROTOCOL_ERROR connection error. (RFC7540 6.10)"),
+	{ok, Socket} = do_handshake(Config),
+	%% Send a CONTINUATION frame on stream 0.
+	ok = gen_tcp:send(Socket, << 0:24, 9:8, 0:5, 1:1, 0:2, 0:32 >>),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+continuation_reject_after_end_headers(Config) ->
+	doc("A CONTINUATION frame after a HEADERS frame with the END_HEADERS flag "
+		"set must be rejected with a PROTOCOL_ERROR connection error. (RFC7540 6.10)"),
+	{ok, Socket} = do_handshake(Config),
+	%% The HEADERS frame ends the header block and leaves the stream open.
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/long_polling">>}
+	]),
+	ok = gen_tcp:send(Socket, [
+		cow_http2:headers(1, nofin, HeadersBlock),
+		<< 0:24, 9:8, 0:5, 1:1, 0:3, 1:31 >>
+	]),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+continuation_reject_after_ended_continuation(Config) ->
+	doc("A CONTINUATION frame after a CONTINUATION frame with the END_HEADERS flag "
+		"set must be rejected with a PROTOCOL_ERROR connection error. (RFC7540 6.10)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock0, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/long_polling">>}
+	]),
+	<<Part1:1/binary, Part2/binary>> = iolist_to_binary(HeadersBlock0),
+	Len2 = byte_size(Part2),
+	ok = gen_tcp:send(Socket, [
+		%% HEADERS without END_HEADERS. The stream stays open.
+		<< 1:24, 1:8, 0:8, 0:1, 1:31, Part1/binary >>,
+		%% CONTINUATION with END_HEADERS.
+		<< Len2:24, 9:8, 0:5, 1:1, 0:3, 1:31, Part2/binary >>,
+		%% Another CONTINUATION.
+		<< 0:24, 9:8, 0:5, 1:1, 0:3, 1:31 >>
+	]),
+	%% Receive a PROTOCOL_ERROR connection error.
+	{ok, << _:24, 7:8, _:72, 1:32 >>} = gen_tcp:recv(Socket, 17, 6000),
+	ok.
+
+accept_headers_multiple_continuations(Config) ->
+	doc("A header block split across more than one CONTINUATION frame "
+		"must be accepted. (RFC7540 6.10)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock0, _} = cow_hpack:encode([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/">>}
+	]),
+	<<Part1:1/binary, Part2:1/binary, Part3/binary>> = iolist_to_binary(HeadersBlock0),
+	Len3 = byte_size(Part3),
+	ok = gen_tcp:send(Socket, [
+		%% HEADERS with END_STREAM and without END_HEADERS.
+		<< 1:24, 1:8, 0:7, 1:1, 0:1, 1:31, Part1/binary >>,
+		<< 1:24, 9:8, 0:8, 0:1, 1:31, Part2/binary >>,
+		<< Len3:24, 9:8, 0:5, 1:1, 0:3, 1:31, Part3/binary >>
+	]),
+	%% Receive a HEADERS frame as a response.
+	{ok, << _:24, 1:8, _:40 >>} = gen_tcp:recv(Socket, 9, 6000),
+	ok.
+
 %% (RFC7540 7) Error Codes
 %   Unknown or unsupported error codes MUST NOT trigger any special
 %   behavior.  These MAY be treated by an implementation as being
 %   equivalent to INTERNAL_ERROR.
+
+goaway_allow_unknown_error_code(Config) ->
+	doc("A GOAWAY frame with an unknown error code must not trigger "
+		"special behavior. (RFC7540 7)"),
+	{ok, Socket} = do_handshake(Config),
+	%% The client is going away. A PING sent with the GOAWAY is still answered.
+	ok = gen_tcp:send(Socket, [
+		<< 8:24, 7:8, 0:40, 0:32, 16#ff:32 >>,
+		cow_http2:ping(16#0102030405060708)
+	]),
+	%% The server's GOAWAY uses NO_ERROR, same as for a known code.
+	{ok, << _:24, 7:8, _:72, 0:32 >>} = gen_tcp:recv(Socket, 17, 1000),
+	{ok, << 8:24, 6:8, 0:7, 1:1, 0:32, 16#0102030405060708:64 >>}
+		= gen_tcp:recv(Socket, 17, 1000),
+	ok.
+
+rst_stream_allow_unknown_error_code(Config) ->
+	doc("An RST_STREAM frame with an unknown error code must not trigger "
+		"special behavior. (RFC7540 7)"),
+	{ok, Socket} = do_handshake(Config),
+	{HeadersBlock, _} = cow_hpack:encode([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"http">>},
+		{<<":authority">>, <<"localhost">>}, %% @todo Correct port number.
+		{<<":path">>, <<"/long_polling">>}
+	]),
+	ok = gen_tcp:send(Socket, [
+		cow_http2:headers(1, nofin, HeadersBlock),
+		<< 4:24, 3:8, 0:9, 1:31, 16#ff:32 >>,
+		cow_http2:ping(16#0102030405060708)
+	]),
+	%% The connection stays up.
+	{ok, << 8:24, 6:8, 0:7, 1:1, 0:32, 16#0102030405060708:64 >>}
+		= gen_tcp:recv(Socket, 17, 1000),
+	ok.
 
 head_response_no_data(Config0) ->
 	doc("A response to a HEAD request must not include a message body. (RFC7540 8.1)"),
