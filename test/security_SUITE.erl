@@ -361,6 +361,9 @@ http2_settings_flood(Config) ->
 			%% We also accept the connection being closed immediately,
 			%% which may happen because we send the GOAWAY right before closing.
 			{error, closed} ->
+				throw(goaway);
+			%% At least on Windows this might also occur.
+			{error, enotconn} ->
 				throw(goaway)
 		end || _ <- lists:seq(1, 20000)],
 		error(flood_successful)
