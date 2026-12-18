@@ -1,0 +1,40 @@
+[appendix]
+== Migrating from Cowboy 2.22 to 2.23
+
+Cowboy 2.23 is a maintenance release. It
+improves the multipart parser and the HTTP/2
+idle timeout.
+
+Cowboy 2.23 requires Erlang/OTP 27.0 or greater.
+
+=== Features added
+
+* `max_header_list_size` may be given to
+  `cowboy_req:read_part/2`. It defaults to 2048.
+  The value was previously hardcoded.
+
+* Update Cowlib to 2.24.0.
+
+=== Optimisation-related changes
+
+* The multipart parser has been optimised.
+
+=== Bugs fixed
+
+* Potential incompatibility: frames received
+  while no HTTP/2 request is in progress no
+  longer reset the `idle_timeout`. The timer
+  resets when a request stream is created,
+  and when data is received while a request
+  is in progress.
+
+* A multipart part now ends only on a full
+  boundary line. Previously a part could
+  mistakenly end early.
+
+* Part headers split across chunks after the
+  preamble are no longer skipped. The boundary
+  is kept so the next chunk continues that block.
+
+* Starting a listener without the `socket_opts`
+  transport option no longer crashes.

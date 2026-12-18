@@ -2,7 +2,7 @@
 
 PROJECT = cowboy
 PROJECT_DESCRIPTION = Small, fast, modern HTTP server.
-PROJECT_VERSION = 2.22.0
+PROJECT_VERSION = 2.23.0
 PROJECT_REGISTERED = cowboy_clock
 
 # Options.
