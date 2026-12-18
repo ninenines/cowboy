@@ -16,7 +16,7 @@ CT_OPTS += -ct_hooks cowboy_ct_hook [] # -boot start_sasl
 LOCAL_DEPS = crypto
 
 DEPS = cowlib ranch
-dep_cowlib = git https://github.com/ninenines/cowlib 2.23.0
+dep_cowlib = git https://github.com/ninenines/cowlib 2.24.0
 dep_ranch = git https://github.com/ninenines/ranch 1.8.1
 
 ifeq ($(COWBOY_QUICER),1)
@@ -53,7 +53,7 @@ define HEX_TARBALL_EXTRA_METADATA
 endef
 
 hex_req_ranch = >= 1.8.0 and < 3.0.0
-hex_req_cowlib = >= 2.23.0 and < 3.0.0
+hex_req_cowlib = >= 2.24.0 and < 3.0.0
 
 # Standard targets.
 
