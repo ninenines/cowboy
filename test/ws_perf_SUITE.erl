@@ -24,7 +24,8 @@
 %% ct.
 
 all() ->
-	[{group, binary}, {group, ascii}, {group, mixed}, {group, japanese}, {group, frag}].
+	[{group, binary}, {group, ascii}, {group, mixed}, {group, japanese},
+		{group, frag}, {group, tls}].
 
 groups() ->
 	All = ct_helper:all(?MODULE),
@@ -32,12 +33,17 @@ groups() ->
 	CommonGroups = cowboy_test:common_groups(All -- Frag, no_parallel),
 	SubGroups = [G || G = {GN, _, _} <- CommonGroups,
 		GN =:= http orelse GN =:= h2c orelse GN =:= http_compress orelse GN =:= h2c_compress],
+	TlsTests = [echo_N_00256B, send_N_00256B],
 	[
 		{binary, [], SubGroups},
 		{ascii, [], SubGroups},
 		{mixed, [], SubGroups},
 		{japanese, [], SubGroups},
-		{frag, [], Frag}
+		{frag, [], Frag},
+		{tls, [], [
+			{tls_https, [], TlsTests},
+			{tls_h2, [], TlsTests}
+		]}
 	].
 
 init_per_suite(Config) ->
@@ -82,7 +88,32 @@ init_per_group(frag, Config) ->
 	ct:pal("Fragmented Websocket frames (ascii.txt and binary)"),
 	cowboy_test:init_http(frag, #{
 		env => #{dispatch => init_dispatch(Config1)}
-	}, Config1).
+	}, Config1);
+init_per_group(tls, Config) ->
+	[{frame_type, binary}|Config];
+init_per_group(Name, Config) when Name =:= tls_https; Name =:= tls_h2 ->
+	ct:pal("Websocket over TLS (~s)", [Name]),
+	Opts0 = #{
+		env => #{dispatch => init_dispatch(Config)},
+		max_frame_size_received => 16384 * 1024 - 1,
+		max_received_frame_rate => {10_000_000, 1}
+	},
+	Opts = case Name of
+		tls_https -> Opts0;
+		tls_h2 -> Opts0#{
+			connection_window_margin_size => 128*1024,
+			enable_connect_protocol => true,
+			max_frame_size_sent => 64*1024,
+			stream_window_data_threshold => 1024,
+			stream_window_margin_size => 128*1024
+		}
+	end,
+	case Name of
+		tls_https ->
+			cowboy_test:init_https(Name, Opts, [{flavor, vanilla}|Config]);
+		tls_h2 ->
+			cowboy_test:init_http2(Name, Opts, [{flavor, vanilla}|Config])
+	end.
 
 init_info(Name, Config) ->
 	DataInfo = case config(frame_type, Config) of
@@ -116,7 +147,8 @@ init_dispatch(_Config) ->
 	cowboy_router:compile([
 		{"localhost", [
 			{"/ws_echo", ws_echo, WsOpts},
-			{"/ws_ignore", ws_ignore, WsOpts}
+			{"/ws_ignore", ws_ignore, WsOpts},
+			{"/ws_flood", ws_flood, WsOpts}
 		]}
 	]).
 
@@ -219,8 +251,8 @@ do_echo(Config, What, Num, FrameSize) ->
 		text -> do_text_data(Config, FrameSize);
 		binary -> rand:bytes(FrameSize)
 	end,
-	%% Heat up the processes before doing the real run.
-%	do_echo_loop(ConnPid, StreamRef, Num, FrameType, FrameData),
+	%% One frame so the processes are warm before the timed run.
+	do_echo_loop(ConnPid, StreamRef, 1, FrameType, FrameData),
 	{Time, _} = timer:tc(?MODULE, do_echo_loop, [ConnPid, StreamRef, Num, FrameType, FrameData]),
 	do_log("~-6s ~-6s ~6s: ~8bµs", [What, FrameType, do_format_size(FrameSize), Time]),
 	gun:ws_send(ConnPid, StreamRef, close),
@@ -287,8 +319,8 @@ do_send(Config, What, Num, FrameSize) ->
 		text -> do_text_data(Config, FrameSize);
 		binary -> rand:bytes(FrameSize)
 	end,
-	%% Heat up the processes before doing the real run.
-%	do_send_loop(Socket, Num, FrameType, Mask, MaskedFrameData),
+	%% One frame so the processes are warm before the timed run.
+	do_send_loop(ConnPid, StreamRef, 1, FrameType, FrameData),
 	{Time, _} = timer:tc(?MODULE, do_send_loop, [ConnPid, StreamRef, Num, FrameType, FrameData]),
 	do_log("~-6s ~-6s ~6s: ~8bµs", [What, FrameType, do_format_size(FrameSize), Time]),
 	gun:ws_send(ConnPid, StreamRef, close),
@@ -407,7 +439,11 @@ do_tcp_send_loop_h1(Socket, Num, FrameType, Mask, MaskedFrameData) ->
 		N when N =< 16#ffff -> << 126:7, N:16 >>;
 		N when N =< 16#7fffffffffffffff -> << 127:7, N:64 >>
 	end,
-	FrameHeader = <<1:1, 0:3, 2:4, 1:1, LenBits/bits, Mask:32>>,
+	Opcode = case FrameType of
+		text -> 1;
+		binary -> 2
+	end,
+	FrameHeader = <<1:1, 0:3, Opcode:4, 1:1, LenBits/bits, Mask:32>>,
 	ok = gen_tcp:send(Socket, [
 		FrameHeader,
 		MaskedFrameData
@@ -432,7 +468,11 @@ do_tcp_send_loop_h2(Socket, Window, Num, FrameType, Mask, MaskedFrameData, Frame
 		N when N =< 16#ffff -> << 126:7, N:16 >>;
 		N when N =< 16#7fffffffffffffff -> << 127:7, N:64 >>
 	end,
-	FrameHeader = <<1:1, 0:3, 2:4, 1:1, LenBits/bits, Mask:32>>,
+	Opcode = case FrameType of
+		text -> 1;
+		binary -> 2
+	end,
+	FrameHeader = <<1:1, 0:3, Opcode:4, 1:1, LenBits/bits, Mask:32>>,
 	ok = gen_tcp:send(Socket, cow_http2:data(1, nofin, [
 		FrameHeader,
 		MaskedFrameData
@@ -460,6 +500,39 @@ do_tcp_wait_window_updates_parse(Socket, Window, Data) ->
 		<<>> ->
 			do_tcp_wait_window_updates(Socket, Window)
 	end.
+
+server_send_0256B(Config) ->
+	doc("Handler pushes 200 binary frames of 256 bytes."),
+	case config(frame_type, Config) of
+		binary -> do_server_send(Config);
+		text -> {skip, "Server-driven send is measured in the binary group."}
+	end.
+
+do_server_send(Config) ->
+	{ok, ConnPid, StreamRef} = do_gun_open_ws("/ws_flood", Config),
+	Rounds = 20,
+	do_server_send_once(ConnPid, StreamRef),
+	{Time, _} = timer:tc(?MODULE, do_server_send_loop, [ConnPid, StreamRef, Rounds]),
+	do_log("~-6s ~-6s ~6s: ~8bµs", [server, binary, "256B", Time]),
+	gun:ws_send(ConnPid, StreamRef, close),
+	{ok, close} = receive_ws(ConnPid, StreamRef),
+	gun_down(ConnPid).
+
+do_server_send_loop(_, _, 0) ->
+	ok;
+do_server_send_loop(ConnPid, StreamRef, Rounds) ->
+	do_server_send_once(ConnPid, StreamRef),
+	do_server_send_loop(ConnPid, StreamRef, Rounds - 1).
+
+do_server_send_once(ConnPid, StreamRef) ->
+	gun:ws_send(ConnPid, StreamRef, {text, <<"GO">>}),
+	do_server_send_recv(ConnPid, StreamRef, 200).
+
+do_server_send_recv(_, _, 0) ->
+	ok;
+do_server_send_recv(ConnPid, StreamRef, N) ->
+	{ok, {binary, <<0:2048>>}} = receive_ws(ConnPid, StreamRef),
+	do_server_send_recv(ConnPid, StreamRef, N - 1).
 
 do_tcp_wait_for_check(Socket) ->
 	receive
@@ -553,12 +626,26 @@ echo_frag_bin_16384KiB_65536B(Config) ->
 	doc("Echo a 16384KiB - 1 binary message sent as 65536-byte fragments."),
 	do_echo_frag(Config, binary, 16384 * 1024 - 1, 65536).
 
+echo_frag_text_ja_00064KiB_00064B(Config) ->
+	doc("Echo a 64KiB Japanese message sent as 64-byte fragments."),
+	{ok, Text} = file:read_file(filename:join(config(data_dir, Config), "japanese.txt")),
+	do_echo_frag_payload(Config, text, do_text_data1(Text, 65536), 64).
+
+%% 21846 copies of U+3042 are 65538 bytes. 64-byte slices split the 3-byte sequence.
+echo_frag_text_split_00064KiB_00064B(Config) ->
+	doc("Echo a 64KiB message of U+3042 sent as 64-byte fragments."),
+	do_echo_frag_payload(Config, text, binary:copy(<<227, 129, 130>>, 21846), 64).
+
 do_echo_frag(Config, Type, MessageSize, FragSize) ->
-	{ok, Socket, _Headers} = ws_SUITE:do_handshake(<<"/ws_echo">>, Config),
 	Payload = case Type of
 		text -> do_text_data(Config, MessageSize);
 		binary -> rand:bytes(MessageSize)
 	end,
+	do_echo_frag_payload(Config, Type, Payload, FragSize).
+
+do_echo_frag_payload(Config, Type, Payload, FragSize) ->
+	{ok, Socket, _Headers} = ws_SUITE:do_handshake(<<"/ws_echo">>, Config),
+	MessageSize = byte_size(Payload),
 	Opcode = case Type of
 		text -> 1;
 		binary -> 2
