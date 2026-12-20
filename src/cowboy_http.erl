@@ -866,15 +866,6 @@ clean_value_ws_end_test_() ->
 				"text/html;level=2;q=0.4, */*;q=0.5">>}
 	],
 	[{V, fun() -> R = clean_value_ws_end(V, byte_size(V) - 1) end} || {V, R} <- Tests].
-
-horse_clean_value_ws_end() ->
-	horse:repeat(200000,
-		clean_value_ws_end(
-			<<"text/*;q=0.3, text/html;q=0.7, text/html;level=1, "
-				"text/html;level=2;q=0.4, */*;q=0.5          ">>,
-			byte_size(<<"text/*;q=0.3, text/html;q=0.7, text/html;level=1, "
-				"text/html;level=2;q=0.4, */*;q=0.5          ">>) - 1)
-	).
 -endif.
 
 request(Buffer, State=#state{transport=Transport,
