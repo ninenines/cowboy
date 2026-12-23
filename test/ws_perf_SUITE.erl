@@ -356,7 +356,6 @@ tcp_send_N_16384B(Config) ->
 	do_tcp_send(Config, tcps_N, 10000, 16384).
 
 do_tcp_send(Config, What, Num, FrameSize) ->
-	{ok, Socket} = do_tcp_handshake(Config, #{}),
 	%% Prepare the frame data.
 	FrameType = config(frame_type, Config),
 	FrameData = case FrameType of
@@ -372,11 +371,18 @@ do_tcp_send(Config, What, Num, FrameSize) ->
 		N when N =< 16#7fffffffffffffff -> 14
 	end,
 	%% Run the benchmark; different function for h1 and h2.
-	{Time, _} = case config(protocol, Config) of
-		http -> timer:tc(?MODULE, do_tcp_send_loop_h1,
-			[Socket, Num, FrameType, Mask, MaskedFrameData]);
-		http2 -> timer:tc(?MODULE, do_tcp_send_loop_h2,
-			[Socket, 65535, Num, FrameType, Mask, MaskedFrameData, FrameSizeWithHeader])
+	{Time, Socket} = case config(protocol, Config) of
+		http ->
+			{ok, Sock} = do_tcp_handshake(Config, #{}),
+			{T, _} = timer:tc(?MODULE, do_tcp_send_loop_h1,
+				[Sock, Num, FrameType, Mask, MaskedFrameData]),
+			{T, Sock};
+		http2 ->
+			{ok, Sock, StreamWindow} = do_tcp_handshake(Config, #{}),
+			{T, _} = timer:tc(?MODULE, do_tcp_send_loop_h2,
+				[Sock, 65535, StreamWindow, Num, FrameType, Mask,
+					MaskedFrameData, FrameSizeWithHeader]),
+			{T, Sock}
 	end,
 	do_log("~-6s ~-6s ~6s: ~8bµs", [What, FrameType, do_format_size(FrameSize), Time]),
 	gen_tcp:close(Socket).
@@ -384,10 +390,11 @@ do_tcp_send(Config, What, Num, FrameSize) ->
 %% Do a prior knowledge handshake.
 do_tcp_handshake(Config, LocalSettings) ->
 	Protocol = config(protocol, Config),
-	Socket1 = case Protocol of
+	case Protocol of
 		http ->
 			{ok, Socket, _} = ws_SUITE:do_handshake(<<"/ws_ignore">>, Config),
-			Socket;
+			ok = inet:setopts(Socket, [{active, true}]),
+			{ok, Socket};
 		http2 ->
 			{ok, Socket} = gen_tcp:connect("localhost", config(port, Config), [binary, {active, false}]),
 			%% Send a valid preface.
@@ -420,12 +427,9 @@ do_tcp_handshake(Config, LocalSettings) ->
 			{ok, RespHeadersBlock} = gen_tcp:recv(Socket, Len1, 1000),
 			{RespHeaders, _} = cow_hpack:decode(RespHeadersBlock),
 			{_, <<"200">>} = lists:keyfind(<<":status">>, 1, RespHeaders),
-			Socket
-	end,
-	%% Enable active mode to avoid delays in receiving data at the end of benchmark.
-	ok = inet:setopts(Socket1, [{active, true}]),
-	%% Stream number 1 is ready.
-	{ok, Socket1}.
+			ok = inet:setopts(Socket, [{active, true}]),
+			{ok, Socket, maps:get(initial_window_size, RemoteSettings, 65535)}
+	end.
 
 do_tcp_send_loop_h1(Socket, 0, _, Mask, _) ->
 	MaskedFrameData = ws_SUITE:do_mask(<<"CHECK">>, Mask, <<>>),
@@ -450,18 +454,20 @@ do_tcp_send_loop_h1(Socket, Num, FrameType, Mask, MaskedFrameData) ->
 	]),
 	do_tcp_send_loop_h1(Socket, Num - 1, FrameType, Mask, MaskedFrameData).
 
-do_tcp_send_loop_h2(Socket, _, 0, _, Mask, _, _) ->
+do_tcp_send_loop_h2(Socket, _, _, 0, _, Mask, _, _) ->
 	MaskedFrameData = ws_SUITE:do_mask(<<"CHECK">>, Mask, <<>>),
 	ok = gen_tcp:send(Socket, cow_http2:data(1, nofin,
 		<<1:1, 0:3, 1:4, 1:1, 5:7, Mask:32, MaskedFrameData/binary>>)),
 	do_tcp_wait_for_check(Socket);
-do_tcp_send_loop_h2(Socket, Window0, Num, FrameType, Mask, MaskedFrameData, FrameSizeWithHeader)
-		when Window0 < FrameSizeWithHeader ->
+do_tcp_send_loop_h2(Socket, Conn0, Stream0, Num, FrameType, Mask, MaskedFrameData,
+		FrameSizeWithHeader) when Conn0 < FrameSizeWithHeader; Stream0 < FrameSizeWithHeader ->
 	%% The remaining window isn't large enough so
 	%% we wait for WINDOW_UPDATE frames.
-	Window = do_tcp_wait_window_updates(Socket, Window0),
-	do_tcp_send_loop_h2(Socket, Window, Num, FrameType, Mask, MaskedFrameData, FrameSizeWithHeader);
-do_tcp_send_loop_h2(Socket, Window, Num, FrameType, Mask, MaskedFrameData, FrameSizeWithHeader) ->
+	{Conn, Stream} = do_tcp_wait_window_updates(Socket, Conn0, Stream0),
+	do_tcp_send_loop_h2(Socket, Conn, Stream, Num, FrameType, Mask,
+		MaskedFrameData, FrameSizeWithHeader);
+do_tcp_send_loop_h2(Socket, Conn, Stream, Num, FrameType, Mask, MaskedFrameData,
+		FrameSizeWithHeader) ->
 	Len = byte_size(MaskedFrameData),
 	LenBits = case Len of
 		N when N =< 125 -> << N:7 >>;
@@ -477,28 +483,26 @@ do_tcp_send_loop_h2(Socket, Window, Num, FrameType, Mask, MaskedFrameData, Frame
 		FrameHeader,
 		MaskedFrameData
 	])),
-	do_tcp_send_loop_h2(Socket, Window - FrameSizeWithHeader,
+	do_tcp_send_loop_h2(Socket, Conn - FrameSizeWithHeader, Stream - FrameSizeWithHeader,
 		Num - 1, FrameType, Mask, MaskedFrameData, FrameSizeWithHeader).
 
-do_tcp_wait_window_updates(Socket, Window) ->
+do_tcp_wait_window_updates(Socket, Conn, Stream) ->
 	receive
 		{tcp, Socket, Data} ->
-			do_tcp_wait_window_updates_parse(Socket, Window, Data)
+			do_tcp_wait_window_updates_parse(Socket, Conn, Stream, Data)
 	after 0 ->
-		Window
+		{Conn, Stream}
 	end.
 
-do_tcp_wait_window_updates_parse(Socket, Window, Data) ->
+do_tcp_wait_window_updates_parse(Socket, Conn, Stream, Data) ->
 	case Data of
-		%% Ignore the connection-wide WINDOW_UPDATE.
-		<<4:24, 8:8, 0:8, 0:32, 0:1, _:31, Rest/bits>> ->
-			do_tcp_wait_window_updates_parse(Socket, Window, Rest);
-		%% Use the stream-specific WINDOW_UPDATE to increment our window.
+		<<4:24, 8:8, 0:8, 0:32, 0:1, Inc:31, Rest/bits>> ->
+			do_tcp_wait_window_updates_parse(Socket, Conn + Inc, Stream, Rest);
 		<<4:24, 8:8, 0:8, 1:32, 0:1, Inc:31, Rest/bits>> ->
-			do_tcp_wait_window_updates_parse(Socket, Window + Inc, Rest);
+			do_tcp_wait_window_updates_parse(Socket, Conn, Stream + Inc, Rest);
 		%% Other frames are not expected.
 		<<>> ->
-			do_tcp_wait_window_updates(Socket, Window)
+			do_tcp_wait_window_updates(Socket, Conn, Stream)
 	end.
 
 server_send_0256B(Config) ->

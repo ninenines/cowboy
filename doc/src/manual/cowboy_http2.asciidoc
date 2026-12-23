@@ -159,7 +159,7 @@ explicitly requests it.
 +
 Note that this value cannot be lower than the default.
 
-initial_stream_window_size (65535)::
+initial_stream_window_size (1048576)::
 
 Initial window size in bytes for new streams. This is the total amount
 of data (from request bodies for example) that may be buffered

@@ -211,8 +211,9 @@ init(Parent, Ref, Socket, Transport, ProxyHeader, Opts) ->
 	{inet:ip_address(), inet:port_number()}, {inet:ip_address(), inet:port_number()},
 	binary() | undefined, binary()) -> no_return().
 
-init(Parent, Ref, Socket, Transport, ProxyHeader, Opts, Peer, Sock, Cert, Buffer) ->
+init(Parent, Ref, Socket, Transport, ProxyHeader, Opts0, Peer, Sock, Cert, Buffer) ->
 	proc_lib:set_label({?MODULE, Ref}),
+	Opts = default_stream_window(Opts0),
 	DynamicBuffer = init_dynamic_buffer_size(Opts),
 	{ok, Preface, HTTP2Machine} = cow_http2_machine:init(server, Opts),
 	%% Send the preface before doing all the init in case we get a socket error.
@@ -256,14 +257,25 @@ init_cancel_rate_limiting(State=#state{opts=Opts}, CurrentTime) ->
 add_period(_, infinity) -> infinity;
 add_period(Time, Period) -> Time + Period.
 
+%% A 64KB stream window makes an upload wait on WINDOW_UPDATE. TCP
+%% delayed ACK often holds that frame for about 40ms. 1MB lets a
+%% normal body proceed. The connection window stays 65535 until
+%% the handler asks to read the body.
+default_stream_window(Opts) ->
+	case maps:is_key(initial_stream_window_size, Opts) of
+		true -> Opts;
+		false -> Opts#{initial_stream_window_size => 1048576}
+	end.
+
 -spec init(pid(), ranch:ref(), inet:socket(), module(),
 	ranch_proxy_header:proxy_info() | undefined, cowboy:opts(),
 	{inet:ip_address(), inet:port_number()}, {inet:ip_address(), inet:port_number()},
 	binary() | undefined, binary(), map() | undefined, cowboy_req:req()) -> no_return().
 
-init(Parent, Ref, Socket, Transport, ProxyHeader, Opts, Peer, Sock, Cert, Buffer,
+init(Parent, Ref, Socket, Transport, ProxyHeader, Opts0, Peer, Sock, Cert, Buffer,
 		_Settings, Req=#{method := Method}) ->
 	proc_lib:set_label({?MODULE, Ref}),
+	Opts = default_stream_window(Opts0),
 	DynamicBuffer = init_dynamic_buffer_size(Opts),
 	{ok, Preface, HTTP2Machine0} = cow_http2_machine:init(server, Opts),
 	{ok, StreamID, HTTP2Machine}
