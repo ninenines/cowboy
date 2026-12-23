@@ -42,7 +42,8 @@
 -export_type([routes/0]).
 
 -type dispatch_match() :: '_' | <<_:8>> | [binary() | '_' | '...' | atom()].
--type dispatch_path() :: {dispatch_match(), cowboy:fields(), module(), any()}.
+-type dispatch_path() :: {dispatch_match(), cowboy:fields(), module(), any()}
+	| {static, #{binary() => {module(), any()}}}.
 -type dispatch_rule() :: {Host::dispatch_match(), cowboy:fields(), Paths::[dispatch_path()]}.
 -opaque dispatch_rules() :: [dispatch_rule()].
 -export_type([dispatch_rules/0]).
@@ -73,7 +74,7 @@ compile_host(HostMatch) when is_binary(HostMatch) ->
 	compile_rules(HostMatch, $., [], [], <<>>).
 
 compile_paths([], Acc) ->
-	lists:reverse(Acc);
+	compress_static(lists:reverse(Acc));
 compile_paths([{PathMatch, Handler, Opts}|Tail], Acc) ->
 	compile_paths([{PathMatch, [], Handler, Opts}|Tail], Acc);
 compile_paths([{PathMatch, Fields, Handler, Opts}|Tail], Acc)
@@ -92,6 +93,87 @@ compile_paths([{<< $/, PathMatch/bits >>, Fields, Handler, Opts}|Tail],
 compile_paths([{PathMatch, _, _, _}|_], _) ->
 	error({badarg, "The following route MUST begin with a slash: "
 		++ binary_to_list(PathMatch)}).
+
+%% A raw-path map beats a linear scan only once the list is long.
+%% Shorter lists stay as they are, so small routers keep the same
+%% compiled form.
+-define(STATIC_ROUTE_MIN, 32).
+
+compress_static(Paths) ->
+	compress_static(Paths, []).
+
+compress_static([], Acc) ->
+	lists:reverse(Acc);
+compress_static([Rule|Tail] = Paths, Acc) ->
+	{Run, Rest} = take_static(Paths, []),
+	case Run of
+		[] ->
+			compress_static(Tail, [Rule|Acc]);
+		_ ->
+			Acc1 = case length(Run) >= ?STATIC_ROUTE_MIN andalso static_map(Run) of
+				Map when is_map(Map), map_size(Map) > 0 ->
+					lists:reverse(Run, [{static, Map}|Acc]);
+				_ ->
+					lists:reverse(Run, Acc)
+			end,
+			compress_static(Rest, Acc1)
+	end.
+
+take_static([Rule|Tail], Acc) ->
+	case static_rule(Rule) of
+		{true, _} ->
+			take_static(Tail, [Rule|Acc]);
+		false ->
+			{lists:reverse(Acc), [Rule|Tail]}
+	end;
+take_static([], Acc) ->
+	{lists:reverse(Acc), []}.
+
+static_rule({Segs, [], _, _}) when is_list(Segs) ->
+	case static_segments(Segs) of
+		true ->
+			Path = path_from_segments(Segs),
+			case split_path(Path) of
+				Segs -> {true, Path};
+				_ -> false
+			end;
+		false ->
+			false
+	end;
+static_rule(_) ->
+	false.
+
+static_segments([]) ->
+	true;
+static_segments([Seg|Tail]) when is_binary(Seg) ->
+	static_segments(Tail);
+static_segments(_) ->
+	false.
+
+%% First route wins when two patterns compile to the same path.
+static_map(Rules) ->
+	static_map(Rules, #{}).
+
+static_map([], Map) ->
+	Map;
+static_map([Rule|Tail], Map) ->
+	{true, Path} = static_rule(Rule),
+	{_, [], Handler, Opts} = Rule,
+	Map1 = case maps:is_key(Path, Map) of
+		true -> Map;
+		false -> Map#{Path => {Handler, Opts}}
+	end,
+	static_map(Tail, Map1).
+
+path_from_segments([]) ->
+	<<"/">>;
+path_from_segments(Segs) ->
+	iolist_to_binary(path_from_segments(Segs, [])).
+
+path_from_segments([Seg], Acc) ->
+	[Acc, $/, Seg];
+path_from_segments([Seg|Tail], Acc) ->
+	path_from_segments(Tail, [Acc, $/, Seg]).
 
 compile_rules(<<>>, _, Segments, Rules, <<>>) ->
 	[Segments|Rules];
@@ -274,6 +356,21 @@ match_path([{PathMatch, Fields, Handler, Opts}|Tail], HostInfo, Tokens,
 	end;
 match_path(_Dispatch, _HostInfo, badrequest, _Bindings) ->
 	{error, badrequest, path};
+%% Long lists of static routes are indexed by the raw path. Anything
+%% that is not an exact key (percent-encoding, dot segments, a trailing
+%% slash) falls through to the original list.
+match_path([{static, PathMap}|Tail], HostInfo, Path, Bindings)
+		when is_binary(Path) ->
+	case PathMap of
+		#{Path := {Handler, Opts}} ->
+			{ok, Handler, Opts, Bindings, HostInfo, undefined};
+		_ ->
+			match_path(Tail, HostInfo, Path, Bindings)
+	end;
+%% Once the path is split, the raw-path index can no longer be used.
+match_path([{static, _}|Tail], HostInfo, Tokens, Bindings)
+		when is_list(Tokens) ->
+	match_path(Tail, HostInfo, Tokens, Bindings);
 match_path(Dispatch, HostInfo, Path, Bindings) ->
 	match_path(Dispatch, HostInfo, split_path(Path), Bindings).
 
@@ -599,5 +696,53 @@ match_same_bindings_test() ->
 		<<"ninenines.eu">>, <<"/path/path">>),
 	{error, notfound, path} = match(Dispatch3,
 		<<"ninenines.eu">>, <<"/path/to">>),
+	ok.
+
+match_static_routes_test() ->
+	Static = [{"/r/" ++ integer_to_list(I), static_h, I}
+		|| I <- lists:seq(1, ?STATIC_ROUTE_MIN)],
+	Dispatch = compile([{'_',
+		[{"/users/:id", bind_h, user}|Static]
+			++ [{"/files/:name", bind_h, file}]}]),
+	[{'_', [], Paths}] = Dispatch,
+	[{[<<"users">>, id], [], bind_h, user}, {static, _}|_] = Paths,
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/1">>),
+	Last = integer_to_binary(?STATIC_ROUTE_MIN),
+	{ok, static_h, ?STATIC_ROUTE_MIN, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/", Last/binary>>),
+	%% Not an exact map key: encoding, a dot segment, and a trailing slash.
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/%31">>),
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/./1">>),
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/./r/1">>),
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/1/">>),
+	{ok, bind_h, user, #{id := <<"42">>}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/users/42">>),
+	{ok, bind_h, file, #{name := <<"a">>}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/files/a">>),
+	{error, notfound, path} = match(Dispatch, <<"localhost">>, <<"/nope">>),
+	Short = [{"/r/" ++ integer_to_list(I), static_h, I}
+		|| I <- lists:seq(1, ?STATIC_ROUTE_MIN - 1)],
+	[{'_', [], ShortPaths}] = compile([{'_', Short}]),
+	false = lists:keymember(static, 1, ShortPaths),
+	Prev = integer_to_binary(?STATIC_ROUTE_MIN - 1),
+	{ok, static_h, ?STATIC_ROUTE_MIN - 1, #{}, undefined, undefined}
+		= match(compile([{'_', Short}]), <<"localhost">>,
+			<<"/r/", Prev/binary>>),
+	Dup = [{"/same", first_h, 1}, {"/same", second_h, 2}|Static],
+	{ok, first_h, 1, #{}, undefined, undefined}
+		= match(compile([{'_', Dup}]), <<"localhost">>, <<"/same">>),
+	HostDispatch = compile([{"example.com", Static}]),
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(HostDispatch, <<"example.com">>, <<"/r/1">>),
+	{ok, static_h, ?STATIC_ROUTE_MIN, #{}, undefined, undefined}
+		= match(HostDispatch, <<"example.com">>, <<"/r/", Last/binary>>),
+	{error, notfound, host}
+		= match(compile([{"example.com", Static}]),
+			<<"other.com">>, <<"/r/1">>),
 	ok.
 -endif.
