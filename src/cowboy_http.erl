@@ -717,6 +717,16 @@ parse_header_colon(Buffer, State=#state{opts=Opts, in_state=PS}, Headers, Num) -
 						{connection_error, protocol_error,
 							'A header line is missing a colon separator. (RFC7230 3.2.4)'})
 			end;
+		%% Already-lowercase names are taken from the buffer. Any other
+		%% name keeps the byte loop so it is lowercased or rejected.
+		Len when Len > 0 ->
+			case fast_hd_name(Buffer, Len) of
+				nomatch ->
+					parse_hd_name(Buffer, State, Headers, Num, <<>>);
+				Name ->
+					<< _:Len/binary, $:, Rest/bits >> = Buffer,
+					parse_hd_before_value(Rest, State, Headers, Num, Name)
+			end;
 		_ ->
 			parse_hd_name(Buffer, State, Headers, Num, <<>>)
 	end.
@@ -727,6 +737,20 @@ match_colon(<< _, Rest/bits >>, N) ->
 	match_colon(Rest, N + 1);
 match_colon(_, _) ->
 	nomatch.
+
+fast_hd_name(Buffer, Len) ->
+	<< Name:Len/binary, _/bits >> = Buffer,
+	case is_lowercase_token(Name) of
+		true -> maybe_copy(Name);
+		false -> nomatch
+	end.
+
+is_lowercase_token(<< C, Rest/bits >>) when ?IS_LTOKEN(C) ->
+	is_lowercase_token(Rest);
+is_lowercase_token(<<>>) ->
+	true;
+is_lowercase_token(_) ->
+	false.
 
 parse_hd_name(<< $:, Rest/bits >>, State, H, Num, SoFar) when SoFar =/= <<>> ->
 	parse_hd_before_value(Rest, State, H, Num, SoFar);
