@@ -239,6 +239,14 @@ before_loop(State=#state{opts=#{hibernate := true}}) ->
 before_loop(State) ->
 	loop(State).
 
+%% The socket already delivered a binary. Appending it to an empty
+%% buffer would allocate a second copy of the same bytes.
+-spec append_buffer(binary(), binary()) -> binary().
+append_buffer(<<>>, Data) ->
+	Data;
+append_buffer(Buffer, Data) ->
+	<<Buffer/binary, Data/binary>>.
+
 next_request(State0=#state{buffer=Buffer}) ->
 	%% Switch back to the request_timeout.
 	State1 = set_timeout(State0, request_timeout),
@@ -264,7 +272,7 @@ loop(State=#state{parent=Parent, socket=Socket, transport=Transport, opts=Opts,
 		%% Socket messages.
 		{OK, Socket, Data} when OK =:= element(1, Messages) ->
 			State1 = maybe_resize_buffer(State, Data),
-			parse(<< Buffer/binary, Data/binary >>, State1);
+			parse(append_buffer(Buffer, Data), State1);
 		{Closed, Socket} when Closed =:= element(2, Messages) ->
 			terminate(State, {socket_error, closed, 'The socket has been closed.'});
 		{Error, Socket, Reason} when Error =:= element(3, Messages) ->
