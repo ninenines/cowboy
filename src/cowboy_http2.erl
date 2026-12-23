@@ -631,7 +631,7 @@ headers_frame_parse_host1(State=#state{ref=Ref, peer=Peer, sock=Sock, cert=Cert,
 				path => Path,
 				qs => Qs,
 				version => 'HTTP/2',
-				headers => headers_to_map(Headers, #{}),
+				headers => headers_to_map(Headers),
 				has_body => IsFin =:= nofin,
 				body_length => BodyLen
 			},
@@ -655,11 +655,20 @@ ensure_port(<<"http">>, undefined) -> 80;
 ensure_port(<<"https">>, undefined) -> 443;
 ensure_port(_, Port) -> Port.
 
-%% This function is necessary to properly handle duplicate headers
-%% and the special-case cookie header.
-headers_to_map([], Acc) ->
+%% Unique names become a map in one step. Duplicates are joined in
+%% arrival order: cookie with "; ", every other field with ", ".
+headers_to_map(Headers) ->
+	Map = maps:from_list(Headers),
+	case map_size(Map) =:= length(Headers) of
+		true ->
+			Map;
+		false ->
+			headers_to_map_join(Headers, #{})
+	end.
+
+headers_to_map_join([], Acc) ->
 	Acc;
-headers_to_map([{Name, Value}|Tail], Acc0) ->
+headers_to_map_join([{Name, Value}|Tail], Acc0) ->
 	Acc = case Acc0 of
 		%% The cookie header does not use proper HTTP header lists.
 		#{Name := Value0} when Name =:= <<"cookie">> ->
@@ -669,7 +678,7 @@ headers_to_map([{Name, Value}|Tail], Acc0) ->
 		_ ->
 			Acc0#{Name => Value}
 	end,
-	headers_to_map(Tail, Acc).
+	headers_to_map_join(Tail, Acc).
 
 headers_frame(State=#state{opts=Opts, streams=Streams}, StreamID, Req) ->
 	try cowboy_stream:init(StreamID, Req, Opts) of
@@ -706,7 +715,7 @@ early_error(State0=#state{ref=Ref, opts=Opts, peer=Peer},
 		ref => Ref,
 		peer => Peer,
 		method => Method,
-		headers => headers_to_map(Headers, #{})
+		headers => headers_to_map(Headers)
 	},
 	RespHeaders0 = #{<<"content-length">> => <<"0">>},
 	Resp = {response, StatusCode0, RespHeaders0, <<>>},
