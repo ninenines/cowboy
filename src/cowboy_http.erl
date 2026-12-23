@@ -165,7 +165,11 @@
 	stream = undefined :: undefined | stream(),
 
 	%% Children processes created by streams.
-	children = cowboy_children:init() :: cowboy_children:children()
+	children = cowboy_children:init() :: cowboy_children:children(),
+
+	%% A no-body request that arrived in one buffer. The next identical
+	%% bytes skip the parser. The binary is a copy so the packet can be freed.
+	req_cache = undefined :: undefined | {binary(), cowboy_req:req()}
 }).
 
 -include_lib("cowlib/include/cow_inline.hrl").
@@ -408,8 +412,22 @@ parse(Buffer, State=#state{in_state=ps_next_request, stream=#stream{}}) ->
 	before_loop(passive(State#state{buffer=Buffer}));
 parse(Buffer, State=#state{in_state=ps_next_request, stream=undefined}) ->
 	next_request(State#state{buffer=Buffer});
+%% Repeated keepalive requests are often byte-identical. Reuse the
+%% parsed req instead of walking the request line and headers again.
+parse(Buffer, State=#state{in_state=#ps_request_line{},
+		req_cache={Buffer, Req0}, in_streamid=StreamID}) ->
+	after_parse({request, Req0#{streamid => StreamID},
+		State#state{in_streamid=StreamID + 1,
+			in_state=ps_next_request, buffer= <<>>}});
 parse(Buffer, State=#state{in_state=#ps_request_line{empty_lines=EmptyLines}}) ->
-	after_parse(parse_request(Buffer, State, EmptyLines));
+	case parse_request(Buffer, State, EmptyLines) of
+		{request, Req, State2=#state{buffer= <<>>, in_state=ps_next_request}}
+				when byte_size(Buffer) =< 8192 ->
+			after_parse({request, Req, State2#state{
+				req_cache={binary:copy(Buffer), Req}}});
+		Other ->
+			after_parse(Other)
+	end;
 parse(Buffer, State=#state{in_state=PS=#ps_header{
 		headers=Headers, num_headers=Num, name=undefined}}) ->
 	after_parse(parse_header(Buffer,
