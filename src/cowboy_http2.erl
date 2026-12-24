@@ -317,6 +317,12 @@ setopts_active(#state{socket=Socket, transport=Transport, opts=Opts}) ->
 safe_setopts_active(State) ->
 	ok = maybe_socket_error(State, setopts_active(State)).
 
+%% TCP_QUICKACK (Linux option 12). Cleared by the stack after one ACK,
+%% so it has to be requested on every packet. Other systems reject it.
+maybe_quickack(Transport, Socket) ->
+	_ = Transport:setopts(Socket, [{raw, 6, 12, <<1:32/native>>}]),
+	ok.
+
 before_loop(State=#state{opts=#{hibernate := true}}, Buffer) ->
 	proc_lib:hibernate(?MODULE, loop, [State, Buffer]);
 before_loop(State, Buffer) ->
@@ -331,6 +337,10 @@ loop(State=#state{parent=Parent, socket=Socket, transport=Transport,
 	receive
 		%% Socket messages.
 		{OK, Socket, Data} when OK =:= element(1, Messages) ->
+			%% Linux delays the ACK of a small frame for up to 40ms.
+			%% A client that leaves Nagle enabled will not send the
+			%% next frame until that ACK arrives.
+			maybe_quickack(Transport, Socket),
 			State1 = #state{streams=Streams} = maybe_resize_buffer(State, Data),
 			%% Frames received while no request is in progress must
 			%% not postpone the idle timeout. Creating a stream resets it.
