@@ -275,6 +275,14 @@ loop(State=#state{parent=Parent, socket=Socket, transport=Transport, opts=Opts,
 			before_loop(State1);
 		%% Socket messages.
 		{OK, Socket, Data} when OK =:= element(1, Messages) ->
+			%% A response ACKs a bodyless request. Quickack only while
+			%% a body or trailers are still expected, so a small GET
+			%% does not pay for the setsockopt.
+			case State#state.in_state of
+				#ps_body{} -> maybe_quickack(Transport, Socket);
+				#ps_trailer{} -> maybe_quickack(Transport, Socket);
+				_ -> ok
+			end,
 			State1 = maybe_resize_buffer(State, Data),
 			parse(append_buffer(Buffer, Data), State1);
 		{Closed, Socket} when Closed =:= element(2, Messages) ->
@@ -325,6 +333,13 @@ loop(State=#state{parent=Parent, socket=Socket, transport=Transport, opts=Opts,
 	after InactivityTimeout ->
 		terminate(State, {internal_error, timeout, 'No message or data received before timeout.'})
 	end.
+
+%% TCP_QUICKACK (Linux option 12). Cleared by the stack after one ACK,
+%% so each packet we need acknowledged asks for it again. Other
+%% systems reject it.
+maybe_quickack(Transport, Socket) ->
+	_ = Transport:setopts(Socket, [{raw, 6, 12, <<1:32/native>>}]),
+	ok.
 
 %% For HTTP/1.1 we have two types of timeouts: the request_timeout
 %% is used when there is no currently ongoing request. This means
@@ -1087,6 +1102,8 @@ request(Buffer, State0=#state{ref=Ref, transport=Transport, peer=Peer, sock=Sock
 		_ ->
 			State = case HasBody of
 				true ->
+					%% The header packet must be ACKed or Nagle holds the body.
+					maybe_quickack(State0#state.transport, State0#state.socket),
 					State0#state{in_state=#ps_body{
 						length = BodyLength,
 						transfer_decode_fun = TDecodeFun,
