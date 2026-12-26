@@ -717,15 +717,29 @@ parse_header_colon(Buffer, State=#state{opts=Opts, in_state=PS}, Headers, Num) -
 						{connection_error, protocol_error,
 							'A header line is missing a colon separator. (RFC7230 3.2.4)'})
 			end;
+		{lower, Len} ->
+			<< Name:Len/binary, $:, Rest/bits >> = Buffer,
+			parse_hd_before_value(Rest, State, Headers, Num, maybe_copy(Name));
 		_ ->
 			parse_hd_name(Buffer, State, Headers, Num, <<>>)
 	end.
 
+match_colon(<< $:, _/bits >>, 0) ->
+	0;
 match_colon(<< $:, _/bits >>, N) ->
-	N;
-match_colon(<< _, Rest/bits >>, N) ->
+	{lower, N};
+match_colon(<< C, Rest/bits >>, N) when ?IS_LTOKEN(C) ->
 	match_colon(Rest, N + 1);
+match_colon(<< _, Rest/bits >>, N) ->
+	match_colon_any(Rest, N + 1);
 match_colon(_, _) ->
+	nomatch.
+
+match_colon_any(<< $:, _/bits >>, N) ->
+	N;
+match_colon_any(<< _, Rest/bits >>, N) ->
+	match_colon_any(Rest, N + 1);
+match_colon_any(_, _) ->
 	nomatch.
 
 parse_hd_name(<< $:, Rest/bits >>, State, H, Num, SoFar) when SoFar =/= <<>> ->
