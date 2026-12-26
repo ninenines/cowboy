@@ -82,7 +82,8 @@
 	path = undefined :: binary(),
 	qs = undefined :: binary(),
 	version = undefined :: cowboy:http_version(),
-	headers = undefined :: cowboy:http_headers() | undefined,
+	%% A list of fields, newest first, until the header block ends.
+	headers = undefined :: cowboy:http_headers() | [{binary(), binary()}] | undefined,
 	num_headers = 0 :: non_neg_integer(),
 	name = undefined :: binary() | undefined
 }).
@@ -665,7 +666,7 @@ parse_version(_, State, _, _, _, _) ->
 
 before_parse_headers(Rest, State, M, A, P, Q, V) ->
 	parse_header(Rest, State#state{in_state=#ps_header{
-		method=M, authority=A, path=P, qs=Q, version=V}}, #{}, 0).
+		method=M, authority=A, path=P, qs=Q, version=V}}, [], 0).
 
 %% Headers.
 
@@ -678,8 +679,8 @@ parse_header(<< $\n, _/bits >>, State=#state{in_state=PS}, Headers, Num) ->
 parse_header(Rest, State=#state{in_state=PS}, Headers, Num) when byte_size(Rest) < 2 ->
 	{more, State#state{buffer=Rest, in_state=PS#ps_header{
 		headers=Headers, num_headers=Num}}};
-parse_header(<< $\r, $\n, Rest/bits >>, S, Headers, _) ->
-	request(Rest, S, Headers);
+parse_header(<< $\r, $\n, Rest/bits >>, S, Headers, Num) ->
+	request(Rest, S, build_headers(Headers, Num));
 parse_header(Buffer, State=#state{opts=Opts, in_state=PS}, Headers, Num) ->
 	MaxHeaders = maps:get(max_headers, Opts, 100),
 	if
@@ -796,13 +797,8 @@ parse_hd_value(Buffer, S=#state{in_state=PS}, Headers0, Num, Name, Len) ->
 	case is_hd_value(Value0) of
 		true ->
 			Value = maybe_copy(clean_value_ws_end(Value0, Len - 1)),
-			Headers = case maps:get(Name, Headers0, undefined) of
-				undefined -> Headers0#{Name => Value};
-				%% The cookie header does not use proper HTTP header lists.
-				Value1 when Name =:= <<"cookie">> -> Headers0#{Name => << Value1/binary, "; ", Value/binary >>};
-				Value1 -> Headers0#{Name => << Value1/binary, ", ", Value/binary >>}
-			end,
-			parse_header(Rest, S, Headers, Num + 1);
+			%% Newest first. build_headers/1 joins duplicates in arrival order.
+			parse_header(Rest, S, [{Name, Value}|Headers0], Num + 1);
 		false ->
 			error_terminate(400, S#state{in_state=PS#ps_header{headers=Headers0, num_headers=Num}},
 				{connection_error, protocol_error,
@@ -867,6 +863,39 @@ clean_value_ws_end_test_() ->
 	],
 	[{V, fun() -> R = clean_value_ws_end(V, byte_size(V) - 1) end} || {V, R} <- Tests].
 -endif.
+
+%% The field list is newest-first. Unique names become a map in one
+%% step. Duplicates are joined in arrival order: cookie with "; ",
+%% every other field with ", ".
+build_headers(undefined) ->
+	#{};
+build_headers(Headers) when is_map(Headers) ->
+	Headers;
+build_headers(List) ->
+	build_headers(List, length(List)).
+
+build_headers(List, Num) ->
+	Map = maps:from_list(List),
+	case map_size(Map) =:= Num of
+		true ->
+			Map;
+		false ->
+			join_headers(lists:reverse(List), #{})
+	end.
+
+join_headers([], Acc) ->
+	Acc;
+join_headers([{Name, Value}|Tail], Acc) ->
+	Acc1 = case Acc of
+		%% The cookie header does not use proper HTTP header lists.
+		#{Name := Value1} when Name =:= <<"cookie">> ->
+			Acc#{Name => << Value1/binary, "; ", Value/binary >>};
+		#{Name := Value1} ->
+			Acc#{Name => << Value1/binary, ", ", Value/binary >>};
+		_ ->
+			Acc#{Name => Value}
+	end,
+	join_headers(Tail, Acc1).
 
 request(Buffer, State=#state{transport=Transport,
 		in_state=PS=#ps_header{authority=Authority, version=Version}}, Headers) ->
@@ -1751,10 +1780,7 @@ error_terminate(StatusCode, State=#state{ref=Ref, peer=Peer, in_state=StreamStat
 			path => Path,
 			qs => Qs,
 			version => Version,
-			headers => case ReqHeaders of
-				undefined -> #{};
-				_ -> ReqHeaders
-			end
+			headers => build_headers(ReqHeaders)
 		}
 	end,
 	early_error(StatusCode, State, Reason, PartialReq, #{<<"connection">> => <<"close">>}),
