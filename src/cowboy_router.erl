@@ -42,7 +42,8 @@
 -export_type([routes/0]).
 
 -type dispatch_match() :: '_' | <<_:8>> | [binary() | '_' | '...' | atom()].
--type dispatch_path() :: {dispatch_match(), cowboy:fields(), module(), any()}.
+-type dispatch_path() :: {dispatch_match(), cowboy:fields(), module(), any()}
+	| {static, #{[binary()] => {module(), any()}}}.
 -type dispatch_rule() :: {Host::dispatch_match(), cowboy:fields(), Paths::[dispatch_path()]}.
 -opaque dispatch_rules() :: [dispatch_rule()].
 -export_type([dispatch_rules/0]).
@@ -73,7 +74,7 @@ compile_host(HostMatch) when is_binary(HostMatch) ->
 	compile_rules(HostMatch, $., [], [], <<>>).
 
 compile_paths([], Acc) ->
-	lists:reverse(Acc);
+	compress_static(lists:reverse(Acc));
 compile_paths([{PathMatch, Handler, Opts}|Tail], Acc) ->
 	compile_paths([{PathMatch, [], Handler, Opts}|Tail], Acc);
 compile_paths([{PathMatch, Fields, Handler, Opts}|Tail], Acc)
@@ -92,6 +93,59 @@ compile_paths([{<< $/, PathMatch/bits >>, Fields, Handler, Opts}|Tail],
 compile_paths([{PathMatch, _, _, _}|_], _) ->
 	error({badarg, "The following route MUST begin with a slash: "
 		++ binary_to_list(PathMatch)}).
+
+%% A token map beats a linear scan only once the list is long.
+%% Shorter lists stay as they are, so small routers keep the same
+%% compiled form.
+-define(STATIC_ROUTE_MIN, 32).
+
+compress_static(Paths) ->
+	compress_static(Paths, []).
+
+compress_static([], Acc) ->
+	lists:reverse(Acc);
+compress_static([Rule|Tail] = Paths, Acc) ->
+	{Run, Rest} = take_static(Paths, []),
+	case Run of
+		[] ->
+			compress_static(Tail, [Rule|Acc]);
+		_ when length(Run) >= ?STATIC_ROUTE_MIN ->
+			compress_static(Rest, [{static, static_map(Run, #{})}|Acc]);
+		_ ->
+			compress_static(Rest, lists:reverse(Run, Acc))
+	end.
+
+take_static([Rule|Tail], Acc) ->
+	case is_static_rule(Rule) of
+		true ->
+			take_static(Tail, [Rule|Acc]);
+		false ->
+			{lists:reverse(Acc), [Rule|Tail]}
+	end;
+take_static([], Acc) ->
+	{lists:reverse(Acc), []}.
+
+is_static_rule({Segs, [], _, _}) when is_list(Segs) ->
+	is_static_segments(Segs);
+is_static_rule(_) ->
+	false.
+
+is_static_segments([]) ->
+	true;
+is_static_segments([Seg|Tail]) when is_binary(Seg) ->
+	is_static_segments(Tail);
+is_static_segments(_) ->
+	false.
+
+%% First route wins when two patterns compile to the same segments.
+static_map([], Map) ->
+	Map;
+static_map([{Segs, [], Handler, Opts}|Tail], Map) ->
+	Map1 = case maps:is_key(Segs, Map) of
+		true -> Map;
+		false -> Map#{Segs => {Handler, Opts}}
+	end,
+	static_map(Tail, Map1).
 
 compile_rules(<<>>, _, Segments, Rules, <<>>) ->
 	[Segments|Rules];
@@ -259,6 +313,14 @@ match_path([{<<"*">>, _, Handler, Opts}|_Tail], HostInfo, <<"*">>, Bindings) ->
 	{ok, Handler, Opts, Bindings, HostInfo, undefined};
 match_path([_|Tail], HostInfo, <<"*">>, Bindings) ->
 	match_path(Tail, HostInfo, <<"*">>, Bindings);
+match_path([{static, TokenMap}|Tail], HostInfo, Tokens, Bindings)
+		when is_list(Tokens) ->
+	case TokenMap of
+		#{Tokens := {Handler, Opts}} ->
+			{ok, Handler, Opts, Bindings, HostInfo, undefined};
+		_ ->
+			match_path(Tail, HostInfo, Tokens, Bindings)
+	end;
 match_path([{PathMatch, Fields, Handler, Opts}|Tail], HostInfo, Tokens,
 		Bindings) when is_list(Tokens) ->
 	case list_match(Tokens, PathMatch, Bindings) of
@@ -599,5 +661,73 @@ match_same_bindings_test() ->
 		<<"ninenines.eu">>, <<"/path/path">>),
 	{error, notfound, path} = match(Dispatch3,
 		<<"ninenines.eu">>, <<"/path/to">>),
+	ok.
+
+match_static_routes_test() ->
+	Static = [{"/r/" ++ integer_to_list(I), static_h, I}
+		|| I <- lists:seq(1, ?STATIC_ROUTE_MIN)],
+	Last = integer_to_binary(?STATIC_ROUTE_MIN),
+	%% Static block after a dynamic route, followed by another dynamic route.
+	Dispatch = compile([{'_',
+		[{"/users/:id", bind_h, user}|Static]
+			++ [{"/files/:name", bind_h, file}]}]),
+	[{'_', [], Paths}] = Dispatch,
+	[{[<<"users">>, id], [], bind_h, user},
+		{static, TokenMap},
+		{[<<"files">>, name], [], bind_h, file}] = Paths,
+	?STATIC_ROUTE_MIN = map_size(TokenMap),
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/1">>),
+	{ok, static_h, ?STATIC_ROUTE_MIN, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/", Last/binary>>),
+	%% Percent-encoding, dot segments, and trailing slash all hit the index.
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/%31">>),
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/./1">>),
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/./r/1">>),
+	{ok, static_h, 1, #{}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/r/1/">>),
+	{ok, bind_h, user, #{id := <<"42">>}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/users/42">>),
+	{ok, bind_h, file, #{name := <<"a">>}, undefined, undefined}
+		= match(Dispatch, <<"localhost">>, <<"/files/a">>),
+	{error, notfound, path} = match(Dispatch, <<"localhost">>, <<"/nope">>),
+	{error, badrequest, path} = match(Dispatch, <<"localhost">>, <<"nope">>),
+	%% Static block before dynamic routes (including root "/").
+	DispatchFirst = compile([{'_',
+		[{"/", root_h, root}|Static] ++ [{"/files/:name", bind_h, file}]}]),
+	[{'_', [], [{static, FirstMap}, {[<<"files">>, name], [], bind_h, file}]}] = DispatchFirst,
+	true = (map_size(FirstMap) =:= ?STATIC_ROUTE_MIN + 1),
+	{ok, root_h, root, #{}, undefined, undefined}
+		= match(DispatchFirst, <<"localhost">>, <<"/">>),
+	{ok, static_h, ?STATIC_ROUTE_MIN, #{}, undefined, undefined}
+		= match(DispatchFirst, <<"localhost">>, <<"/r/", Last/binary>>),
+	{ok, bind_h, file, #{name := <<"b">>}, undefined, undefined}
+		= match(DispatchFirst, <<"localhost">>, <<"/files/b">>),
+	%% Short static lists stay unindexed.
+	Short = [{"/r/" ++ integer_to_list(I), static_h, I}
+		|| I <- lists:seq(1, ?STATIC_ROUTE_MIN - 1)],
+	[{'_', [], ShortPaths}] = compile([{'_', Short}]),
+	false = lists:keymember(static, 1, ShortPaths),
+	Prev = integer_to_binary(?STATIC_ROUTE_MIN - 1),
+	{ok, static_h, ?STATIC_ROUTE_MIN - 1, #{}, undefined, undefined}
+		= match(compile([{'_', Short}]), <<"localhost">>,
+			<<"/r/", Prev/binary>>),
+	%% First route wins on duplicates.
+	Dup = [{"/same", first_h, 1}, {"/same", second_h, 2}|Static],
+	{ok, first_h, 1, #{}, undefined, undefined}
+		= match(compile([{'_', Dup}]), <<"localhost">>, <<"/same">>),
+	%% Host bindings and "*" are preserved.
+	HostDispatch = compile([
+		{":sub.example.com", Static ++ [{"*", star_h, star}]}
+	]),
+	{ok, static_h, 1, #{sub := <<"api">>}, undefined, undefined}
+		= match(HostDispatch, <<"api.example.com">>, <<"/r/1">>),
+	{ok, star_h, star, #{sub := <<"api">>}, undefined, undefined}
+		= match(HostDispatch, <<"api.example.com">>, <<"*">>),
+	{error, notfound, host}
+		= match(HostDispatch, <<"other.com">>, <<"/r/1">>),
 	ok.
 -endif.
