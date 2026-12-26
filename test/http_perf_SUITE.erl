@@ -664,7 +664,11 @@ do_gun_open(Config, Extra) ->
 		stream_window_data_threshold => 1024,
 		stream_window_margin_size => 64 * 1024
 	}, maps:get(http2_opts, Extra, #{})),
-	cowboy_test:gun_open(Config, Extra#{http2_opts => H2}).
+	TcpOpts = [{nodelay, true}|maps:get(tcp_opts, Extra, [])],
+	cowboy_test:gun_open(Config, Extra#{
+		http2_opts => H2,
+		tcp_opts => TcpOpts
+	}).
 
 do_log_reqs(Config, What, Time, Reqs) ->
 	do_log("~32s: ~8bµs ~8.1freqs/s", [
