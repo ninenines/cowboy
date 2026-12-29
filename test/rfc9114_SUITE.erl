@@ -349,6 +349,84 @@ req_empty_fin_content_length(Config) ->
 	#{reason := h3_message_error} = do_wait_stream_aborted(StreamRef),
 	ok.
 
+reject_data_size_smaller_than_content_length(Config) ->
+	doc("A DATA frame that ends the body short of content-length aborts "
+		"the stream with H3_MESSAGE_ERROR. (RFC9114 4.1.2)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedRequest, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>},
+		{<<"content-length">>, <<"12">>}
+	], 0, cow_qpack:init(encoder)),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedRequest)),
+		EncodedRequest,
+		<<0>>,
+		cow_http3:encode_int(6),
+		<<"Hello!">>
+	], ?QUIC_SEND_FLAG_FIN),
+	#{reason := h3_message_error} = do_wait_stream_aborted(StreamRef),
+	%% The connection stays usable.
+	ok = do_followup_get(Conn).
+
+reject_data_size_larger_than_content_length(Config) ->
+	doc("A DATA frame larger than content-length aborts the stream "
+		"with H3_MESSAGE_ERROR. (RFC9114 4.1.2)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedRequest, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>},
+		{<<"content-length">>, <<"12">>}
+	], 0, cow_qpack:init(encoder)),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedRequest)),
+		EncodedRequest,
+		<<0>>,
+		cow_http3:encode_int(13),
+		<<"Hello! World!">>
+	]),
+	#{reason := h3_message_error} = do_wait_stream_aborted(StreamRef),
+	%% The connection stays usable.
+	ok = do_followup_get(Conn).
+
+reject_data_size_different_than_content_length_with_trailers(Config) ->
+	doc("Trailers after a body that does not match content-length abort "
+		"the stream with H3_MESSAGE_ERROR. (RFC9114 4.1.2)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedRequest, _EncData1, EncSt0} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>},
+		{<<"content-length">>, <<"12">>}
+	], 0, cow_qpack:init(encoder)),
+	{ok, EncodedTrailers, _EncData2, _EncSt} = cow_qpack:encode_field_section([
+		{<<"content-type">>, <<"text/plain">>}
+	], 0, EncSt0),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedRequest)),
+		EncodedRequest,
+		<<0>>,
+		cow_http3:encode_int(6),
+		<<"Hello!">>,
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedTrailers)),
+		EncodedTrailers
+	], ?QUIC_SEND_FLAG_FIN),
+	#{reason := h3_message_error} = do_wait_stream_aborted(StreamRef),
+	%% The connection stays usable.
+	ok = do_followup_get(Conn).
+
 req_trace_fin(Config) ->
 	doc("TRACE with FIN is rejected and the connection stays up. (RFC9114 4.4)"),
 	#{conn := Conn} = do_connect(Config),
