@@ -310,6 +310,9 @@ parse1(State, #stream{id=StreamID, status={wt_stream, SessionID}}, Data, IsFin) 
 parse1(State, Stream=#stream{status={data, Len}, id=StreamID}, Data, IsFin) ->
 	DataLen = byte_size(Data),
 	if
+		DataLen < Len, IsFin =:= fin ->
+			terminate(State, {connection_error, h3_frame_error,
+				'Last frame on stream was truncated. (RFC9114 7.1)'});
 		DataLen < Len ->
 			%% We don't have the full frame but this is the end of the
 			%% data we have. So FrameIsFin is equivalent to IsFin here.
@@ -325,6 +328,9 @@ parse1(State, Stream=#stream{status={relaying, {data, Len}, RelayPid}, id=Stream
 		Data, IsFin) ->
 	DataLen = byte_size(Data),
 	if
+		DataLen < Len, IsFin =:= fin ->
+			terminate(State, {connection_error, h3_frame_error,
+				'Last frame on stream was truncated. (RFC9114 7.1)'});
 		DataLen < Len ->
 			%% We don't have the full frame but this is the end of the
 			%% data we have. So FrameIsFin is equivalent to IsFin here.
@@ -339,6 +345,9 @@ parse1(State, Stream=#stream{status={relaying, {data, Len}, RelayPid}, id=Stream
 parse1(State, Stream=#stream{status={ignore, Len}, id=StreamID}, Data, IsFin) ->
 	DataLen = byte_size(Data),
 	if
+		DataLen < Len, IsFin =:= fin ->
+			terminate(State, {connection_error, h3_frame_error,
+				'Last frame on stream was truncated. (RFC9114 7.1)'});
 		DataLen < Len ->
 			loop(stream_store(State, Stream#stream{status={ignore, Len - DataLen}}));
 		true ->
@@ -408,9 +417,13 @@ parse1(State=#state{opts=Opts}, Stream=#stream{status=Status0, id=StreamID}, Dat
 				fin when Status0 =:= {unidi, control} ->
 					terminate(State, {connection_error, h3_closed_critical_stream,
 						'A control stream was closed. (RFC9114 6.2.1)'});
+				%% Unknown or reserved unidi streams stay stopping after
+				%% STOP_SENDING. The following FIN is not a request end.
+				fin when Data =:= <<>>, Status0 =:= stopping ->
+					loop(State);
+				%% No partial frame remains. The FIN ends the message.
 				fin when Data =:= <<>> ->
-		-           %% The buffer was already reset to <<>>.
-					loop(stream_store(State, Stream));
+					fin_request_stream(State, Stream);
 				fin ->
 					terminate(State, {connection_error, h3_frame_error,
 						'Last frame on stream was truncated. (RFC9114 7.1)'})
@@ -423,6 +436,21 @@ parse1(State=#state{opts=Opts}, Stream=#stream{status=Status0, id=StreamID}, Dat
 %% flag if there's no data remaining to be read.
 is_fin(fin, <<>>) -> fin;
 is_fin(_, _) -> nofin.
+
+%% RFC9114 4.1. A request stream that ends before the message is
+%% complete is aborted. Otherwise the handler is told the body ended.
+fin_request_stream(State=#state{http3_machine=HTTP3Machine},
+		Stream=#stream{id=StreamID}) ->
+	case cow_http3_machine:remote_fin(StreamID, HTTP3Machine) of
+		{ok, HTTP3Machine1} ->
+			loop(data_frame(State#state{http3_machine=HTTP3Machine1},
+				Stream, fin, <<>>));
+		{ignore, HTTP3Machine1} ->
+			loop(State#state{http3_machine=HTTP3Machine1});
+		{error, Error={stream_error, _, _}, HTTP3Machine1} ->
+			loop(close_stream(State#state{http3_machine=HTTP3Machine1},
+				Stream, Error))
+	end.
 
 parse_unidirectional_stream_header(State0=#state{http3_machine=HTTP3Machine0},
 		Stream0=#stream{id=StreamID}, Data, IsFin) ->

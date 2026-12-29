@@ -262,6 +262,126 @@ req_stream(Config) ->
 	ok = do_wait_peer_send_shutdown(StreamRef),
 	ok = do_wait_stream_closed(StreamRef).
 
+req_empty_fin(Config) ->
+	doc("A FIN with no payload ends the request body. (RFC9114 4.1)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedRequest, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/echo/read_body">>},
+		{<<"content-length">>, <<"0">>}
+	], 0, cow_qpack:init(encoder)),
+	%% MsQuic folds a FIN into the HEADERS receive when both are
+	%% already queued. Wait until the headers are in, then send
+	%% a FIN with no payload.
+	Ref = config(ref, Config),
+	{Ref, ConnsSup, supervisor, _} = lists:keyfind(Ref, 1,
+		supervisor:which_children(corral_sup)),
+	[{_, Pid, _, _}] = supervisor:which_children(ConnsSup),
+	1 = erlang:trace(Pid, true, [call]),
+	1 = erlang:trace_pattern({cowboy_http3, headers_frame, 6}, true, [local]),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedRequest)),
+		EncodedRequest
+	]),
+	receive
+		{trace, Pid, call, {cowboy_http3, headers_frame, _}} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	erlang:trace(Pid, false, [call]),
+	erlang:trace_pattern({cowboy_http3, headers_frame, 6}, false, [local]),
+	{ok, _} = quicer:send(StreamRef, <<>>, ?QUIC_SEND_FLAG_FIN),
+	#{
+		headers := #{<<":status">> := <<"200">>},
+		body := <<>>
+	} = do_receive_response(StreamRef),
+	ok.
+
+req_empty_fin_incomplete(Config) ->
+	doc("A FIN before a complete request aborts the stream "
+		"with H3_REQUEST_INCOMPLETE. (RFC9114 4.1)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, _} = quicer:send(StreamRef, <<>>, ?QUIC_SEND_FLAG_FIN),
+	#{reason := h3_request_incomplete} = do_wait_stream_aborted(StreamRef),
+	ok.
+
+req_empty_fin_content_length(Config) ->
+	doc("A FIN that ends the body short of content-length aborts "
+		"the stream with H3_MESSAGE_ERROR. (RFC9114 4.1.2)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedRequest, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/echo/read_body">>},
+		{<<"content-length">>, <<"1">>}
+	], 0, cow_qpack:init(encoder)),
+	%% MsQuic folds a FIN into the HEADERS receive when both are
+	%% already queued. A FIN on the HEADERS frame is a different
+	%% error. Wait until the headers are in, then send the FIN.
+	Ref = config(ref, Config),
+	{Ref, ConnsSup, supervisor, _} = lists:keyfind(Ref, 1,
+		supervisor:which_children(corral_sup)),
+	[{_, Pid, _, _}] = supervisor:which_children(ConnsSup),
+	1 = erlang:trace(Pid, true, [call]),
+	1 = erlang:trace_pattern({cowboy_http3, headers_frame, 6}, true, [local]),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedRequest)),
+		EncodedRequest
+	]),
+	receive
+		{trace, Pid, call, {cowboy_http3, headers_frame, _}} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	erlang:trace(Pid, false, [call]),
+	erlang:trace_pattern({cowboy_http3, headers_frame, 6}, false, [local]),
+	{ok, _} = quicer:send(StreamRef, <<>>, ?QUIC_SEND_FLAG_FIN),
+	#{reason := h3_message_error} = do_wait_stream_aborted(StreamRef),
+	ok.
+
+req_trace_fin(Config) ->
+	doc("TRACE with FIN is rejected and the connection stays up. (RFC9114 4.4)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedTrace, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"TRACE">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>}
+	], 0, cow_qpack:init(encoder)),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedTrace)),
+		EncodedTrace
+	], ?QUIC_SEND_FLAG_FIN),
+	#{headers := #{<<":status">> := <<"501">>}} = do_receive_response(StreamRef),
+	%% The 501 is sent before the empty remainder is parsed. A second
+	%% request shows that remainder did not take the connection down.
+	{ok, StreamRef2} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedGet, _EncData2, _EncSt2} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>}
+	], 0, cow_qpack:init(encoder)),
+	{ok, _} = quicer:send(StreamRef2, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(EncodedGet)),
+		EncodedGet
+	], ?QUIC_SEND_FLAG_FIN),
+	#{headers := #{<<":status">> := <<"200">>}} = do_receive_response(StreamRef2),
+	ok.
+
 %% @todo Same test as above but with content-length unset?
 
 req_stream_two_requests(Config) ->
@@ -1437,6 +1557,21 @@ unidi_abort_reserved_type(Config) ->
 	#{reason := h3_stream_creation_error} = do_wait_stream_aborted(StreamRef),
 	ok.
 
+unidi_fin_reserved_type(Config) ->
+	doc("A FIN on a reserved unidirectional stream must not be a "
+		"connection error. (RFC9114 6.2, RFC9114 6.2.3)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn,
+		#{open_flag => ?QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL}),
+	{ok, _} = quicer:send(StreamRef, [
+		cow_http3:encode_int(do_reserved_type()),
+		<<"pad">>
+	], ?QUIC_SEND_FLAG_FIN),
+	%% STOP_SENDING is not visible once the send side has already
+	%% finished. A later request shows that the FIN did not take
+	%% the connection down.
+	ok = do_followup_get(Conn).
+
 %% As certain stream types can affect connection state, a recipient SHOULD NOT
 %% discard data from incoming unidirectional streams prior to reading the stream type.
 
@@ -1448,8 +1583,16 @@ unidi_abort_reserved_type(Config) ->
 %%       a little in order to save resources. We could create them when the
 %%       client does as well, or something similar.
 
-%% A receiver MUST tolerate unidirectional streams being closed or reset prior
-%% to the reception of the unidirectional stream header.
+unidi_closed_before_header(Config) ->
+	doc("A unidirectional stream closed before its header must be "
+		"tolerated. (RFC9114 6.2)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn,
+		#{open_flag => ?QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL}),
+	%% Quicer drops a zero-length receive, and the stream is already
+	%% closed by the time the server accepts it.
+	{ok, _} = quicer:send(StreamRef, <<>>, ?QUIC_SEND_FLAG_FIN),
+	ok = do_followup_get(Conn).
 
 %% Each side MUST initiate a single control stream at the beginning of the
 %% connection and send its SETTINGS frame as the first frame on this stream.
@@ -1923,6 +2066,47 @@ data_frame_truncated(Config) ->
 		<<"Hello ">>
 	], ?QUIC_SEND_FLAG_FIN),
 	%% The connection should have been closed.
+	#{reason := h3_frame_error} = do_wait_connection_closed(Conn),
+	ok.
+
+data_frame_truncated_empty_fin(Config) ->
+	doc("A later FIN in the middle of a DATA frame is an "
+		"H3_FRAME_ERROR connection error. (RFC9114 7.1)"),
+	#{conn := Conn} = do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, EncodedHeaders, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"POST">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/echo/read_body">>},
+		{<<"content-length">>, <<"6">>}
+	], 0, cow_qpack:init(encoder)),
+	%% The payload matches content-length. The DATA frame length
+	%% does not. Wait until the headers are in so the FIN is not
+	%% folded into this receive.
+	Ref = config(ref, Config),
+	{Ref, ConnsSup, supervisor, _} = lists:keyfind(Ref, 1,
+		supervisor:which_children(corral_sup)),
+	[{_, Pid, _, _}] = supervisor:which_children(ConnsSup),
+	1 = erlang:trace(Pid, true, [call]),
+	1 = erlang:trace_pattern({cowboy_http3, headers_frame, 6}, true, [local]),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>, %% HEADERS frame.
+		cow_http3:encode_int(iolist_size(EncodedHeaders)),
+		EncodedHeaders,
+		<<0>>, %% DATA frame.
+		cow_http3:encode_int(13),
+		<<"Hello ">>
+	]),
+	receive
+		{trace, Pid, call, {cowboy_http3, headers_frame, _}} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	erlang:trace(Pid, false, [call]),
+	erlang:trace_pattern({cowboy_http3, headers_frame, 6}, false, [local]),
+	{ok, _} = quicer:send(StreamRef, <<>>, ?QUIC_SEND_FLAG_FIN),
 	#{reason := h3_frame_error} = do_wait_connection_closed(Conn),
 	ok.
 
@@ -2465,6 +2649,22 @@ do_wait_settings(Conn) ->
 	after 5000 ->
 		{error, timeout}
 	end.
+
+do_followup_get(Conn) ->
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, Encoded, _EncData, _EncSt} = cow_qpack:encode_field_section([
+		{<<":method">>, <<"GET">>},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, <<"/">>}
+	], 0, cow_qpack:init(encoder)),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(Encoded)),
+		Encoded
+	], ?QUIC_SEND_FLAG_FIN),
+	#{headers := #{<<":status">> := <<"200">>}} = do_receive_response(StreamRef),
+	ok.
 
 do_receive_data(StreamRef) ->
 	receive
