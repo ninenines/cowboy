@@ -103,56 +103,6 @@ start_quic(Ref, QuicOpts0, ProtoOpts0) ->
 	},
 	corral:start_listener(Ref, QuicOpts, cowboy_quic, ProtoOpts).
 
-
-%	SocketOpts0 = maps:get(socket_opts, TransOpts, []),
-%	{Port, SocketOpts2} = case lists:keytake(port, 1, SocketOpts0) of
-%		{value, {port, Port0}, SocketOpts1} ->
-%			{Port0, SocketOpts1};
-%		false ->
-%			{port_0(), SocketOpts0}
-%	end,
-%	SocketOpts = [
-%		{alpn, ["h3"]}, %% @todo Why not binary?
-%		%% We only need 3 for control and QPACK enc/dec,
-%		%% but we need more for WebTransport. %% @todo Use 3 if WT is disabled.
-%		{peer_unidi_stream_count, 100},
-%		{peer_bidi_stream_count, 100},
-%		%% For WebTransport.
-%		%% @todo We probably don't want it enabled if WT isn't used.
-%		{datagram_send_enabled, 1},
-%		{datagram_receive_enabled, 1}
-%	|SocketOpts2],
-%	_ListenerPid = spawn(fun() ->
-%		{ok, Listener} = quicer:listen(Port, SocketOpts),
-%		Parent ! {ok, Listener},
-%		_AcceptorPid = [spawn(fun AcceptLoop() ->
-%			{ok, Conn} = quicer:accept(Listener, []),
-%			Pid = spawn(fun() ->
-%				receive go -> ok end,
-%				%% We have to do the handshake after handing control of
-%				%% the connection otherwise streams may come in before
-%				%% the controlling process is changed and messages will
-%				%% not be sent to the correct process.
-%				{ok, Conn} = quicer:handshake(Conn),
-%				process_flag(trap_exit, true), %% @todo Only if supervisor though.
-%				try cowboy_http3:init(Parent, Ref, Conn, ProtoOpts)
-%				catch
-%					exit:{shutdown,_} -> ok;
-%					C:E:S -> log(error, "CRASH ~p:~p:~p", [C,E,S], ProtoOpts)
-%				end
-%			end),
-%			ok = quicer:controlling_process(Conn, Pid),
-%			Pid ! go,
-%			AcceptLoop()
-%		end) || _ <- lists:seq(1, 20)],
-%		%% Listener process must not terminate.
-%		receive after infinity -> ok end
-%	end),
-%	receive
-%		{ok, Listener} ->
-%			{ok, Listener}
-%	end.
-
 -endif.
 
 ensure_connection_type(TransOpts=#{connection_type := ConnectionType}) ->

@@ -18,9 +18,10 @@ runs the `req_SUITE`).
 
 ## Experimental features
 HTTP/3 and WebTransport are currently experimental and are
-hidden behind compile flags. Set `COWBOY_QUICER=1` and
-`GUN_QUICER=1` to enable but only if working on HTTP/3
-or WebTransport.
+hidden behind a compile flag. Set `CORRAL_DEPS` to `quic`,
+`quicer` or `quic quicer` to enable them, and only when
+working on HTTP/3 or WebTransport. A blank value leaves
+them off.
 
 ## Layout
 - `src/` - .erl files
