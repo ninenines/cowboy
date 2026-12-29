@@ -417,8 +417,7 @@ parse1(State=#state{opts=Opts}, Stream=#stream{status=Status0, id=StreamID}, Dat
 				fin when Status0 =:= {unidi, control} ->
 					terminate(State, {connection_error, h3_closed_critical_stream,
 						'A control stream was closed. (RFC9114 6.2.1)'});
-				%% Unknown or reserved unidi streams stay stopping after
-				%% STOP_SENDING. The following FIN is not a request end.
+				%% The stream was already aborted. This FIN is not a request end.
 				fin when Data =:= <<>>, Status0 =:= stopping ->
 					loop(State);
 				%% No partial frame remains. The FIN ends the message.
@@ -474,13 +473,13 @@ parse_unidirectional_stream_header(State0=#state{http3_machine=HTTP3Machine0},
 		%% Unknown stream types must be ignored. We choose to abort the
 		%% stream instead of reading and discarding the incoming data.
 		{undefined, _} ->
-			loop(stream_stop_sending_local(State0, Stream0, h3_stream_creation_error));
+			loop(abort_unidi_stream(State0, Stream0, h3_stream_creation_error));
 		%% Very unlikely to happen but WebTransport headers may be fragmented
 		%% as they are more than one byte. The fin flag in this case is an error,
 		%% but because it happens in WebTransport application data (the Session ID)
 		%% we only reset the impacted stream and not the entire connection.
 		more when IsFin =:= fin ->
-			loop(stream_stop_sending_local(State0, Stream0, h3_stream_creation_error));
+			loop(abort_unidi_stream(State0, Stream0, h3_stream_creation_error));
 		more ->
 			loop(stream_store(State0, Stream0#stream{buffer=Data}))
 	end.
@@ -1262,6 +1261,17 @@ stream_stop_sending_local(State=#state{backend=QuicBackend, conn=Conn},
 		Stream=#stream{id=StreamID}, Reason) ->
 	QuicBackend:stop_sending(Conn, StreamID, cow_http3:error_to_code(Reason)),
 	stream_store(State, Stream#stream{status=stopping}).
+
+%% Unknown, reserved, or incomplete unidi types have no handler.
+%% Drop the stream now. Leaving it would keep it until the connection
+%% ends. The id lingers so a following FIN is not an unknown stream.
+abort_unidi_stream(State=#state{backend=QuicBackend, conn=Conn,
+		http3_machine=HTTP3Machine0, streams=Streams},
+		#stream{id=StreamID}, Reason) ->
+	QuicBackend:stop_sending(Conn, StreamID, cow_http3:error_to_code(Reason)),
+	{closed, HTTP3Machine} = cow_http3_machine:discard_stream(StreamID, HTTP3Machine0),
+	stream_linger(State#state{http3_machine=HTTP3Machine,
+		streams=maps:remove(StreamID, Streams)}, StreamID).
 
 %% @todo Graceful connection shutdown.
 %% We terminate the connection immediately if it hasn't fully been initialized.
