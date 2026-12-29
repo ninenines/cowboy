@@ -1373,10 +1373,15 @@ stream_reset_remote(State, Stream=#stream{id=StreamID, status={wt_session, _}}, 
 %{ok, {relaying, _, _}} ->
 %	not sure, terminate the stream but how?
 	%RelayPid ! {'$cowboy_relay_data', {self(), StreamID}, IsFin, Data},
-%% Unidi stream before header or stream already in the process of stopping.
+%% Unidi stream before its type. No handler. (RFC9114 6.2)
+stream_reset_remote(State=#state{http3_machine=HTTP3Machine0, streams=Streams},
+		#stream{id=StreamID, status=header}, _) ->
+	{closed, HTTP3Machine} = cow_http3_machine:reset_stream_remote(StreamID, HTTP3Machine0),
+	stream_linger(State#state{http3_machine=HTTP3Machine,
+		streams=maps:remove(StreamID, Streams)}, StreamID);
+%% Stream already in the process of stopping.
 stream_reset_remote(State=#state{http3_machine=HTTP3Machine0},
-		#stream{id=StreamID, status=Status}, _)
-		when Status =:= header; Status =:= stopping ->
+		#stream{id=StreamID, status=stopping}, _) ->
 	{_, HTTP3Machine} = cow_http3_machine:reset_stream_remote(StreamID, HTTP3Machine0),
 	State#state{http3_machine=HTTP3Machine};
 %% Other streams.
@@ -1404,6 +1409,12 @@ stream_reset_remote(State0=#state{http3_machine=HTTP3Machine0},
 stream_stop_sending_remote(State, error, _) ->
 	%% @todo Stream may be local unidi control or local unidi encoder/decoder
 	State;
+%% Unidi stream before its type. No handler. (RFC9114 6.2)
+stream_stop_sending_remote(State=#state{http3_machine=HTTP3Machine0, streams=Streams},
+		#stream{id=StreamID, status=header}, _) ->
+	{closed, HTTP3Machine} = cow_http3_machine:stop_sending_remote(StreamID, HTTP3Machine0),
+	stream_linger(State#state{http3_machine=HTTP3Machine,
+		streams=maps:remove(StreamID, Streams)}, StreamID);
 %% WT stream: propagate event.
 stream_stop_sending_remote(State=#state{http3_machine=HTTP3Machine0},
 		#stream{id=StreamID, status={wt_stream, SessionID}},

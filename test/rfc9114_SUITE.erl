@@ -1692,6 +1692,40 @@ unidi_fin_before_type_dropped(Config) ->
 	erlang:trace_pattern({cow_http3_machine, discard_stream, 2}, false, [local]),
 	ok = do_followup_get(Conn).
 
+unidi_reset_before_type(Config) ->
+	doc("A unidirectional stream reset before its type must be "
+		"dropped. A later request must succeed. (RFC9114 6.2)"),
+	Ref = config(ref, Config),
+	{Ref, ConnsSup, supervisor, _} = lists:keyfind(Ref, 1,
+		supervisor:which_children(corral_sup)),
+	Before = supervisor:which_children(ConnsSup),
+	#{conn := Conn} = do_connect(Config),
+	[{_, Pid, _, _}] = supervisor:which_children(ConnsSup) -- Before,
+	Monitor = monitor(process, Pid),
+	1 = erlang:trace(Pid, true, [call]),
+	1 = erlang:trace_pattern({cow_http3_machine, new_unidi_stream, 3}, true, [local]),
+	{ok, StreamRef} = quicer:start_stream(Conn,
+		#{open_flag => ?QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL}),
+	%% Incomplete type. The stream exists and its type is still unknown.
+	{ok, _} = quicer:send(StreamRef, <<1:2, 16#54:14>>),
+	receive
+		{trace, Pid, call, {cow_http3_machine, new_unidi_stream, _}} ->
+			ok
+	after 5000 ->
+		error(timeout)
+	end,
+	quicer:async_shutdown_stream(StreamRef,
+		?QUIC_STREAM_SHUTDOWN_FLAG_ABORT_SEND, 0),
+	receive
+		{'DOWN', Monitor, process, Pid, _} ->
+			error(connection_down)
+	after 500 ->
+		ok
+	end,
+	erlang:trace(Pid, false, [call]),
+	erlang:trace_pattern({cow_http3_machine, new_unidi_stream, 3}, false, [local]),
+	ok = do_followup_get(Conn).
+
 unidi_fin_reserved_type(Config) ->
 	doc("A FIN on a reserved unidirectional stream must not be a "
 		"connection error. (RFC9114 6.2, RFC9114 6.2.3)"),
