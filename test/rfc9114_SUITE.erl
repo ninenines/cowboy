@@ -90,6 +90,38 @@ get_set_env(Config) ->
 		cowboy:stop_listener(RanchRef)
 	end.
 
+push_ignored(Config) ->
+	doc("A push command does not crash the connection."),
+	Ref = ?FUNCTION_NAME,
+	Dispatch = cowboy_router:compile([
+		{"localhost", [
+			{"/", hello_h, []},
+			{"/resp/:key[/:arg]", resp_h, []}
+		]}
+	]),
+	H3Config = cowboy_test:init_http3(Ref, #{
+		env => #{dispatch => Dispatch}
+	}, Config),
+	try
+		#{conn := Conn} = do_connect(H3Config),
+		{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+		{ok, Encoded, _EncData, _EncSt} = cow_qpack:encode_field_section([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"https">>},
+			{<<":authority">>, <<"localhost">>},
+			{<<":path">>, <<"/resp/push">>}
+		], 0, cow_qpack:init(encoder)),
+		{ok, _} = quicer:send(StreamRef, [
+			<<1>>,
+			cow_http3:encode_int(iolist_size(Encoded)),
+			Encoded
+		], ?QUIC_SEND_FLAG_FIN),
+		#{headers := #{<<":status">> := <<"200">>}} = do_receive_response(StreamRef),
+		ok = do_followup_get(Conn)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
 stop_listener(Config) ->
 	doc("cowboy:stop_listener stops a Corral listener."),
 	Ref = ?FUNCTION_NAME,

@@ -808,45 +808,9 @@ commands(State0=#state{backend=QuicBackend, conn=Conn, http3_machine=HTTP3Machin
 			State0#state{http3_machine=HTTP3Machine}
 	end,
 	commands(State, Stream, Tail);
-%% Send a push promise.
-%%
-%% @todo Responses sent as a result of a push_promise request
-%% must not send push_promise frames themselves.
-%%
-%% @todo We should not send push_promise frames when we are
-%% in the closing http2_status.
-%commands(State0=#state{socket=Socket, transport=Transport, http3_machine=HTTP3Machine0},
-%		Stream, [{push, Method, Scheme, Host, Port, Path, Qs, Headers0}|Tail]) ->
-%	Authority = case {Scheme, Port} of
-%		{<<"http">>, 80} -> Host;
-%		{<<"https">>, 443} -> Host;
-%		_ -> iolist_to_binary([Host, $:, integer_to_binary(Port)])
-%	end,
-%	PathWithQs = iolist_to_binary(case Qs of
-%		<<>> -> Path;
-%		_ -> [Path, $?, Qs]
-%	end),
-%	PseudoHeaders = #{
-%		method => Method,
-%		scheme => Scheme,
-%		authority => Authority,
-%		path => PathWithQs
-%	},
-%	%% We need to make sure the header value is binary before we can
-%	%% create the Req object, as it expects them to be flat.
-%	Headers = maps:to_list(maps:map(fun(_, V) -> iolist_to_binary(V) end, Headers0)),
-%	%% @todo
-%	State = case cow_http2_machine:prepare_push_promise(StreamID, HTTP3Machine0,
-%			PseudoHeaders, Headers) of
-%		{ok, PromisedStreamID, HeaderBlock, HTTP3Machine} ->
-%			Transport:send(Socket, cow_http2:push_promise(
-%				StreamID, PromisedStreamID, HeaderBlock)),
-%			headers_frame(State0#state{http3_machine=HTTP2Machine},
-%				PromisedStreamID, fin, Headers, PseudoHeaders, 0);
-%		{error, no_push} ->
-%			State0
-%	end,
-%	commands(State, Stream, Tail);
+%% @todo Implement push promises.
+commands(State, Stream, [{push, _, _, _, _, _, _, _}|Tail]) ->
+	commands(State, Stream, Tail);
 %%% Read the request body.
 %commands(State0=#state{flow=Flow, streams=Streams}, Stream, [{flow, Size}|Tail]) ->
 commands(State, Stream, [{flow, _Size}|Tail]) ->
