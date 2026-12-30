@@ -71,9 +71,12 @@ CT_SUITES := $(filter-out examples http_perf ws_perf,$(CT_SUITES))
 endif
 
 # Don't run HTTP/3 test suites on Windows.
+# quicer does not build there. The client tests include
+# quicer.hrl, and test-build compiles every suite, so the
+# test compile does not define CORRAL on this platform.
 
 ifeq ($(PLATFORM),msys2)
-CT_SUITES := $(filter-out rfc9114 rfc9204 rfc9220,$(CT_SUITES))
+CT_SUITES := $(filter-out draft_h3_webtransport rfc9114 rfc9204 rfc9220,$(CT_SUITES))
 endif
 
 # Compile options.
@@ -83,7 +86,9 @@ TEST_ERLC_OPTS += +'{parse_transform, eunit_autoexport}'
 
 ifneq ($(strip $(CORRAL_DEPS)),)
 ERLC_OPTS += -D CORRAL=1
+ifneq ($(PLATFORM),msys2)
 TEST_ERLC_OPTS += -D CORRAL=1
+endif
 endif
 
 # Generate rebar.config on build.
