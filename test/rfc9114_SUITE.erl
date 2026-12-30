@@ -43,7 +43,8 @@ end_per_group(Name, _) ->
 init_routes(_) -> [
 	{"localhost", [
 		{"/", hello_h, []},
-		{"/echo/:key", echo_h, []}
+		{"/echo/:key", echo_h, []},
+		{"/long_polling", long_polling_h, []}
 	]}
 ].
 
@@ -1350,11 +1351,13 @@ reject_pseudo_headers_in_trailers(Config) ->
 		"with an H3_MESSAGE_ERROR stream error. (RFC9114 4.3, RFC9114 4.1.2)"),
 	#{conn := Conn} = do_connect(Config),
 	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	%% /long_polling stays open. "/" replies at once and the
+	%% stop becomes H3_NO_ERROR before the trailers are read.
 	{ok, EncodedHeaders, _EncData1, EncSt0} = cow_qpack:encode_field_section([
-		{<<":method">>, <<"GET">>},
+		{<<":method">>, <<"POST">>},
 		{<<":scheme">>, <<"https">>},
 		{<<":authority">>, <<"localhost">>},
-		{<<":path">>, <<"/">>},
+		{<<":path">>, <<"/long_polling">>},
 		{<<"trailer">>, <<"x-checksum">>}
 	], 0, cow_qpack:init(encoder)),
 	{ok, EncodedTrailers, _EncData2, _EncSt} = cow_qpack:encode_field_section([
