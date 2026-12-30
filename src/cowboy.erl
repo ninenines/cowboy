@@ -135,7 +135,20 @@ add_socket_opt(Opt, SocketOpts) ->
 -spec stop_listener(ranch:ref()) -> ok | {error, not_found}.
 
 stop_listener(Ref) ->
-	ranch:stop_listener(Ref).
+	case stop_corral_listener(Ref) of
+		ok ->
+			ok;
+		{error, not_found} ->
+			ranch:stop_listener(Ref)
+	end.
+
+-ifdef(CORRAL).
+stop_corral_listener(Ref) ->
+	corral:stop_listener(Ref).
+-else.
+stop_corral_listener(_) ->
+	{error, not_found}.
+-endif.
 
 -spec get_env(ranch:ref(), atom()) -> ok.
 

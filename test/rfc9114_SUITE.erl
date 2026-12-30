@@ -61,6 +61,31 @@ quic_backend(Config) ->
 		cowboy_test:stop_group(Ref)
 	end.
 
+stop_listener(Config) ->
+	doc("cowboy:stop_listener stops a Corral listener."),
+	Ref = ?FUNCTION_NAME,
+	try
+		cowboy_test:init_http3(Ref, #{
+			env => #{dispatch => cowboy_router:compile(init_routes(Config))}
+		}, Config),
+		ok = cowboy:stop_listener(Ref),
+		{error, not_found} = corral:stop_listener(Ref),
+		{error, not_found} = cowboy:stop_listener(Ref)
+	after
+		cowboy_test:stop_group(Ref)
+	end,
+	%% A Ranch listener still stops through the same function.
+	RanchRef = stop_listener_ranch,
+	{ok, _} = cowboy:start_clear(RanchRef, [{port, 0}], #{
+		env => #{dispatch => cowboy_router:compile(init_routes(Config))}
+	}),
+	try
+		ok = cowboy:stop_listener(RanchRef),
+		{error, not_found} = cowboy:stop_listener(RanchRef)
+	after
+		cowboy:stop_listener(RanchRef)
+	end.
+
 datagram_default(Config) ->
 	doc("start_quic advertises max_datagram_frame_size 65535."),
 	Ref = ?FUNCTION_NAME,

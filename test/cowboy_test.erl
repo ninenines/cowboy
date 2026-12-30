@@ -52,19 +52,12 @@ init_http3(Ref, QuicOpts0, ProtoOpts, Config) ->
 		keyfile => DataDir ++ "/server.key"
 	},
 	ct:pal("wc ~0p", [supervisor:which_children(corral_sup)]),
-	{ok, Listener} = cowboy:start_quic(Ref, QuicOpts, ProtoOpts),
+	{ok, _} = cowboy:start_quic(Ref, QuicOpts, ProtoOpts),
 	Port = corral:get_port(Ref),
-	%% @todo Keep listener information around in a better place.
-	persistent_term:put({cowboy_test_quic, Ref}, Listener),
 	[{ref, Ref}, {type, quic}, {protocol, http3}, {port, Port}, {opts, QuicOpts}|Config].
 
 stop_group(Ref) ->
-	case persistent_term:get({cowboy_test_quic, Ref}, undefined) of
-		undefined ->
-			cowboy:stop_listener(Ref);
-		_ ->
-			corral:stop_listener(Ref)
-	end.
+	cowboy:stop_listener(Ref).
 
 %% Common group of listeners used by most suites.
 
