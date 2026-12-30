@@ -61,6 +61,35 @@ quic_backend(Config) ->
 		cowboy_test:stop_group(Ref)
 	end.
 
+get_set_env(Config) ->
+	doc("get_env and set_env use the Corral protocol options."),
+	Ref = ?FUNCTION_NAME,
+	Dispatch = cowboy_router:compile(init_routes(Config)),
+	try
+		cowboy_test:init_http3(Ref, #{
+			env => #{dispatch => Dispatch, the_key => the_value}
+		}, Config),
+		Dispatch = cowboy:get_env(Ref, dispatch),
+		the_value = cowboy:get_env(Ref, the_key, the_default),
+		the_default = cowboy:get_env(Ref, missing_key, the_default),
+		ok = cowboy:set_env(Ref, the_key, other),
+		other = cowboy:get_env(Ref, the_key)
+	after
+		cowboy_test:stop_group(Ref)
+	end,
+	%% A Ranch listener still uses Ranch protocol options.
+	RanchRef = get_set_env_ranch,
+	{ok, _} = cowboy:start_clear(RanchRef, [{port, 0}], #{
+		env => #{dispatch => Dispatch, the_key => the_value}
+	}),
+	try
+		Dispatch = cowboy:get_env(RanchRef, dispatch),
+		ok = cowboy:set_env(RanchRef, the_key, other),
+		other = cowboy:get_env(RanchRef, the_key)
+	after
+		cowboy:stop_listener(RanchRef)
+	end.
+
 stop_listener(Config) ->
 	doc("cowboy:stop_listener stops a Corral listener."),
 	Ref = ?FUNCTION_NAME,

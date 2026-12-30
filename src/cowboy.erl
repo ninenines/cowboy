@@ -153,24 +153,59 @@ stop_corral_listener(_) ->
 -spec get_env(ranch:ref(), atom()) -> ok.
 
 get_env(Ref, Name) ->
-	Opts = ranch:get_protocol_options(Ref),
+	{_, Opts} = protocol_options(Ref),
 	Env = maps:get(env, Opts, #{}),
 	maps:get(Name, Env).
 
 -spec get_env(ranch:ref(), atom(), any()) -> ok.
 
 get_env(Ref, Name, Default) ->
-	Opts = ranch:get_protocol_options(Ref),
+	{_, Opts} = protocol_options(Ref),
 	Env = maps:get(env, Opts, #{}),
 	maps:get(Name, Env, Default).
 
 -spec set_env(ranch:ref(), atom(), any()) -> ok.
 
 set_env(Ref, Name, Value) ->
-	Opts = ranch:get_protocol_options(Ref),
+	%% The write uses the same backend as the read. A listener that
+	%% disappears after the read must not be stored on the other.
+	{Backend, Opts} = protocol_options(Ref),
 	Env = maps:get(env, Opts, #{}),
 	Opts2 = maps:put(env, maps:put(Name, Value, Env), Opts),
-	ok = ranch:set_protocol_options(Ref, Opts2).
+	ok = set_protocol_options(Backend, Ref, Opts2).
+
+protocol_options(Ref) ->
+	case corral_protocol_options(Ref) of
+		{ok, Opts} ->
+			{corral, Opts};
+		{error, not_found} ->
+			{ranch, ranch:get_protocol_options(Ref)}
+	end.
+
+-ifdef(CORRAL).
+corral_protocol_options(Ref) ->
+	try
+		{ok, corral:get_protocol_options(Ref)}
+	catch error:badarg ->
+		{error, not_found}
+	end.
+
+set_protocol_options(corral, Ref, Opts) ->
+	case corral:set_protocol_options(Ref, Opts) of
+		ok ->
+			ok;
+		{error, not_found} ->
+			error(badarg)
+	end;
+set_protocol_options(ranch, Ref, Opts) ->
+	ranch:set_protocol_options(Ref, Opts).
+-else.
+corral_protocol_options(_) ->
+	{error, not_found}.
+
+set_protocol_options(ranch, Ref, Opts) ->
+	ranch:set_protocol_options(Ref, Opts).
+-endif.
 
 %% Internal.
 
