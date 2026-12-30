@@ -59,7 +59,7 @@ webtransport_handle(Event = {stream_data, StreamID, _IsFin, <<"TEST:", Test/bits
 		<<"drain_session">> ->
 			{[drain_session], Streams};
 		<<"close_session">> ->
-			{[close], Streams};
+			{[close_session], Streams};
 		<<"close_session_app_code">> ->
 			{[{close_session, 1234567890}], Streams};
 		<<"close_session_app_code_msg">> ->

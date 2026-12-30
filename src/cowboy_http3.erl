@@ -256,13 +256,13 @@ parse1(State=#state{backend=QuicBackend, conn=Conn}, Stream=#stream{id=SessionID
 		{wt_session, normal}}, Data, IsFin) ->
 	case cow_capsule:parse(Data) of
 		{ok, wt_drain_session, Rest} ->
-			webtransport_event(State, SessionID, close_initiated),
+			webtransport_event(State, SessionID, drain_session),
 			parse1(State, Stream, Rest, IsFin);
 		%% @todo Rename AppCode to AppErrno throughout.
 		{ok, {wt_close_session, AppCode, AppMsg}, Rest} ->
 			%% This event will be handled specially and lead
 			%% to the termination of the session process.
-			webtransport_event(State, SessionID, {closed, AppCode, AppMsg}),
+			webtransport_event(State, SessionID, {close_session, AppCode, AppMsg}),
 			%% Shutdown the CONNECT stream immediately.
 			QuicBackend:send(Conn, SessionID, fin, <<>>),
 			%% @todo Don't crash, error out properly.
@@ -271,7 +271,7 @@ parse1(State=#state{backend=QuicBackend, conn=Conn}, Stream=#stream{id=SessionID
 		more when IsFin =:= fin ->
 			%% Cleanly terminating the CONNECT stream is equivalent
 			%% to an application error code of 0 and empty message.
-			webtransport_event(State, SessionID, {closed, 0, <<>>}),
+			webtransport_event(State, SessionID, {close_session, 0, <<>>}),
 			%% Shutdown the CONNECT stream fully.
 			QuicBackend:send(Conn, SessionID, fin, <<>>),
 			loop(webtransport_terminate_session(State, Stream));
@@ -1330,8 +1330,9 @@ stream_reset_remote(State=#state{http3_machine=HTTP3Machine0},
 	{_, HTTP3Machine} = cow_http3_machine:reset_stream_remote(StreamID, HTTP3Machine0),
 	State#state{http3_machine=HTTP3Machine};
 %% WT session: closed abruptly.
-stream_reset_remote(State, Stream=#stream{id=StreamID, status={wt_session, _}}, _) ->
-	webtransport_event(State, StreamID, closed_abruptly),
+stream_reset_remote(State, Stream=#stream{id=StreamID, status={wt_session, _}}, AppErrno) ->
+	webtransport_event(State, StreamID,
+		{session_error, stream_reset, cow_http3:code_to_error(AppErrno)}),
 	webtransport_terminate_session(State, Stream);
 %% @todo Relay interface should have an event to indicate resets/shutdowns/errors.
 %{ok, {relaying, _, _}} ->
@@ -1392,8 +1393,9 @@ stream_stop_sending_remote(State=#state{http3_machine=HTTP3Machine0},
 	{_, HTTP3Machine} = cow_http3_machine:stop_sending_remote(StreamID, HTTP3Machine0),
 	State#state{http3_machine=HTTP3Machine};
 %% WT session: closed abruptly.
-stream_stop_sending_remote(State, Stream=#stream{id=StreamID, status={wt_session, _}}, _) ->
-	webtransport_event(State, StreamID, closed_abruptly),
+stream_stop_sending_remote(State, Stream=#stream{id=StreamID, status={wt_session, _}}, AppErrno) ->
+	webtransport_event(State, StreamID,
+		{session_error, stop_sending, cow_http3:code_to_error(AppErrno)}),
 	webtransport_terminate_session(State, Stream);
 %% @todo Relay interface should have an event to indicate resets/shutdowns/errors.
 %{ok, {relaying, _, _}} ->
@@ -1442,7 +1444,7 @@ stream_stop_sending_remote(State=#state{backend=QuicBackend, conn=Conn, http3_ma
 %		%% In the WT session's case, streams will be
 %		%% removed in webtransport_terminate_session.
 %		{Stream=#stream{status={wt_session, _}}, _} ->
-%			webtransport_event(State, StreamID, closed_abruptly),
+%			webtransport_event(State, StreamID, {session_error, stream_reset, undefined}),
 %			webtransport_terminate_session(State, Stream);
 %		{#stream{state=undefined}, Streams} ->
 %			%% Unidi stream has no handler/children.
