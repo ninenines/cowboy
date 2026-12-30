@@ -92,7 +92,6 @@ start_quic(Ref, QuicOpts0, ProtoOpts0) ->
 	{QuicOpts1, ConnectionType} = ensure_connection_type(QuicOpts0),
 	QuicOpts = QuicOpts1#{
 		alpn => [<<"h3">>],
-		backend => maps:get(backend, QuicOpts1, corral_quicer),
 		%% MsQuic advertises 65535 when datagrams are enabled
 		%% and has no other size.
 		max_datagram_frame_size =>
