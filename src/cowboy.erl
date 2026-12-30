@@ -133,20 +133,17 @@ add_socket_opt(Opt, SocketOpts) ->
 
 -spec stop_listener(ranch:ref()) -> ok | {error, not_found}.
 
+-ifdef(CORRAL).
 stop_listener(Ref) ->
-	case stop_corral_listener(Ref) of
+	case corral:stop_listener(Ref) of
 		ok ->
 			ok;
 		{error, not_found} ->
 			ranch:stop_listener(Ref)
 	end.
-
--ifdef(CORRAL).
-stop_corral_listener(Ref) ->
-	corral:stop_listener(Ref).
 -else.
-stop_corral_listener(_) ->
-	{error, not_found}.
+stop_listener(Ref) ->
+	ranch:stop_listener(Ref).
 -endif.
 
 -spec get_env(ranch:ref(), atom()) -> ok.
@@ -173,20 +170,12 @@ set_env(Ref, Name, Value) ->
 	Opts2 = maps:put(env, maps:put(Name, Value, Env), Opts),
 	ok = set_protocol_options(Backend, Ref, Opts2).
 
-protocol_options(Ref) ->
-	case corral_protocol_options(Ref) of
-		{ok, Opts} ->
-			{corral, Opts};
-		{error, not_found} ->
-			{ranch, ranch:get_protocol_options(Ref)}
-	end.
-
 -ifdef(CORRAL).
-corral_protocol_options(Ref) ->
+protocol_options(Ref) ->
 	try
-		{ok, corral:get_protocol_options(Ref)}
+		{corral, corral:get_protocol_options(Ref)}
 	catch error:badarg ->
-		{error, not_found}
+		{ranch, ranch:get_protocol_options(Ref)}
 	end.
 
 set_protocol_options(corral, Ref, Opts) ->
@@ -199,8 +188,8 @@ set_protocol_options(corral, Ref, Opts) ->
 set_protocol_options(ranch, Ref, Opts) ->
 	ranch:set_protocol_options(Ref, Opts).
 -else.
-corral_protocol_options(_) ->
-	{error, not_found}.
+protocol_options(Ref) ->
+	{ranch, ranch:get_protocol_options(Ref)}.
 
 set_protocol_options(ranch, Ref, Opts) ->
 	ranch:set_protocol_options(Ref, Opts).
