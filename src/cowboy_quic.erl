@@ -35,11 +35,15 @@ start_link(Ref, QuicBackend, Conn, Opts) ->
 	-> no_return().
 
 connection_process(Parent, Ref, QuicBackend, Conn, Opts) ->
-	{ok, #{alpn := <<"h3">>}} = QuicBackend:handshake(Conn),
-	_ = case maps:get(connection_type, Opts, supervisor) of
-		worker -> ok;
-		supervisor -> process_flag(trap_exit, true)
-	end,
-	cowboy_http3:init(Parent, Ref, QuicBackend, Conn, Opts).
+	case QuicBackend:handshake(Conn) of
+		{ok, #{alpn := <<"h3">>}} ->
+			_ = case maps:get(connection_type, Opts, supervisor) of
+				worker -> ok;
+				supervisor -> process_flag(trap_exit, true)
+			end,
+			cowboy_http3:init(Parent, Ref, QuicBackend, Conn, Opts);
+		{error, Reason} ->
+			exit({shutdown, Reason})
+	end.
 
 -endif.

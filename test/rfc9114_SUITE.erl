@@ -61,6 +61,18 @@ quic_backend(Config) ->
 		cowboy_test:stop_group(Ref)
 	end.
 
+quic_default_backend(Config) ->
+	doc("start_quic leaves the backend unset so Corral's default applies."),
+	Ref = ?FUNCTION_NAME,
+	try
+		cowboy_test:init_http3(Ref, #{
+			env => #{dispatch => cowboy_router:compile(init_routes(Config))}
+		}, Config),
+		corral_quic = corral_ets:get_backend(Ref)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
 get_set_env(Config) ->
 	doc("get_env and set_env use the Corral protocol options."),
 	Ref = ?FUNCTION_NAME,
@@ -273,8 +285,9 @@ datagram_connect(Config) ->
 
 alpn(Config) ->
 	doc("Successful ALPN negotiation. (RFC9114 3.1)"),
-	{ok, Conn} = quicer:connect("localhost", config(port, Config),
-		#{alpn => ["h3"], verify => none}, 5000),
+	{ok, Conn} = quicer:connect({127,0,0,1}, config(port, Config),
+		#{alpn => ["h3"], verify => none, peer_unidi_stream_count => 3},
+		5000),
 	{ok, <<"h3">>} = quicer:negotiated_protocol(Conn),
 	%% To make sure the connection is fully established we wait
 	%% to receive the SETTINGS frame on the control stream.
@@ -283,9 +296,24 @@ alpn(Config) ->
 
 alpn_error(Config) ->
 	doc("Failed ALPN negotiation using the 'h2' token. (RFC9114 3.1)"),
+	Ref = config(ref, Config),
+	{Ref, ConnsSup, supervisor, _} = lists:keyfind(Ref, 1,
+		supervisor:which_children(corral_sup)),
+	Before = supervisor:which_children(ConnsSup),
 	{error, transport_down, #{status := alpn_neg_failure}}
-		= quicer:connect("localhost", config(port, Config),
+		= quicer:connect({127,0,0,1}, config(port, Config),
 			#{alpn => ["h2"], verify => none}, 5000),
+	%% The failed handshake must exit. Other connections may still
+	%% be winding down from earlier cases in this group.
+	New = supervisor:which_children(ConnsSup) -- Before,
+	_ = [begin
+		Monitor = monitor(process, Pid),
+		receive
+			{'DOWN', Monitor, process, Pid, _} -> ok
+		after 1000 ->
+			error({still_up, Pid})
+		end
+	end || {_, Pid, _, _} <- New],
 	ok.
 
 %% @todo 3.2. Connection Establishment
@@ -303,8 +331,9 @@ alpn_error(Config) ->
 
 req_stream(Config) ->
 	doc("Complete lifecycle of a request stream. (RFC9114 4.1)"),
-	{ok, Conn} = quicer:connect("localhost", config(port, Config),
-		#{alpn => ["h3"], verify => none}, 5000),
+	{ok, Conn} = quicer:connect({127,0,0,1}, config(port, Config),
+		#{alpn => ["h3"], verify => none, peer_unidi_stream_count => 3},
+		5000),
 	%% To make sure the connection is fully established we wait
 	%% to receive the SETTINGS frame on the control stream.
 	{ok, ControlRef, _Settings} = do_wait_settings(Conn),
@@ -552,8 +581,9 @@ req_stream_two_requests(Config) ->
 	doc("Receipt of multiple requests on a single stream must "
 		"be rejected with an H3_MESSAGE_ERROR stream error. "
 		"(RFC9114 4.1, RFC9114 4.1.2)"),
-	{ok, Conn} = quicer:connect("localhost", config(port, Config),
-		#{alpn => ["h3"], verify => none}, 5000),
+	{ok, Conn} = quicer:connect({127,0,0,1}, config(port, Config),
+		#{alpn => ["h3"], verify => none, peer_unidi_stream_count => 3},
+		5000),
 	%% To make sure the connection is fully established we wait
 	%% to receive the SETTINGS frame on the control stream.
 	{ok, ControlRef, _Settings} = do_wait_settings(Conn),
@@ -1646,6 +1676,11 @@ unidi_allow_at_least_three(Config) ->
 			{quic, dgram_state_changed, Conn, _} ->
 				Loop();
 			{quic, peer_needs_streams, Conn, _} ->
+				Loop();
+			%% The server's encoder and decoder streams.
+			{quic, new_stream, _, _} ->
+				Loop();
+			{quic, Data, _, _} when is_binary(Data) ->
 				Loop();
 			%% Any other we do care.
 			Msg ->
@@ -2876,8 +2911,15 @@ do_connect(Config) ->
 	do_connect(Config, #{}).
 
 do_connect(Config, Opts) ->
-	{ok, Conn} = quicer:connect("localhost", config(port, Config),
-		Opts#{alpn => ["h3"], verify => none}, 5000),
+	%% RFC 9114 6.2: each peer must allow at least three
+	%% unidirectional streams. quicer's default is one.
+	%% Drop server streams left by an earlier connection in
+	%% this process. They are not the new peer's control stream.
+	drain_pending_streams(),
+	{ok, Conn} = quicer:connect({127,0,0,1}, config(port, Config),
+		Opts#{alpn => ["h3"], verify => none,
+			peer_unidi_stream_count =>
+				maps:get(peer_unidi_stream_count, Opts, 3)}, 5000),
 	%% To make sure the connection is fully established we wait
 	%% to receive the SETTINGS frame on the control stream.
 	{ok, ControlRef, Settings} = do_wait_settings(Conn),
@@ -2886,6 +2928,15 @@ do_connect(Config, Opts) ->
 		control => ControlRef, %% This is the peer control stream.
 		settings => Settings
 	}.
+
+%% new_stream messages already queued belong to a previous connection.
+drain_pending_streams() ->
+	receive
+		{quic, new_stream, _, _} ->
+			drain_pending_streams()
+	after 0 ->
+		ok
+	end.
 
 do_wait_settings(Conn) ->
 	receive
