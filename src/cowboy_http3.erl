@@ -33,6 +33,7 @@
 	connection_type => worker | supervisor,
 	enable_connect_protocol => boolean(),
 	env => cowboy_middleware:env(),
+	invalid_response_headers => error_terminate | ignore,
 	logger => module(),
 	max_decode_blocked_streams => 0..16#3fffffffffffffff,
 	max_decode_table_size => 0..16#3fffffffffffffff,
@@ -647,7 +648,13 @@ early_error(State0=#state{ref=Ref, opts=Opts, peer=Peer},
 	Resp = {response, StatusCode0, RespHeaders0, <<>>},
 	try cowboy_stream:early_error(StreamID, Reason, PartialReq, Resp, Opts) of
 		{response, StatusCode, RespHeaders, RespBody} ->
-			send_response(State0, Stream, StatusCode, RespHeaders, RespBody)
+			case maybe_invalid_response_headers(RespHeaders, State0) of
+				error_terminate ->
+					close_stream(State0, Stream, {internal_error, invalid_response_header,
+						'An invalid response header was detected.'});
+				{ok, RespHeaders1} ->
+					send_response(State0, Stream, StatusCode, RespHeaders1, RespBody)
+			end
 	catch Class:Exception:Stacktrace ->
 		cowboy:log(cowboy_stream:make_error_log(early_error,
 			[StreamID, Reason, PartialReq, Resp, Opts],
@@ -779,16 +786,34 @@ commands(State=#state{http3_machine=HTTP3Machine}, Stream=#stream{id=StreamID},
 	end;
 %% Send an informational response.
 commands(State0, Stream, [{inform, StatusCode, Headers}|Tail]) ->
-	State = send_headers(State0, Stream, idle, StatusCode, Headers),
-	commands(State, Stream, Tail);
+	case maybe_invalid_response_headers(Headers, State0) of
+		error_terminate ->
+			close_stream(State0, Stream, {internal_error, invalid_response_header,
+				'An invalid response header was detected in an informational response.'});
+		{ok, Headers1} ->
+			State = send_headers(State0, Stream, idle, StatusCode, Headers1),
+			commands(State, Stream, Tail)
+	end;
 %% Send response headers.
 commands(State0, Stream, [{response, StatusCode, Headers, Body}|Tail]) ->
-	State = send_response(State0, Stream, StatusCode, Headers, Body),
-	commands(State, Stream, Tail);
+	case maybe_invalid_response_headers(Headers, State0) of
+		error_terminate ->
+			close_stream(State0, Stream, {internal_error, invalid_response_header,
+				'An invalid response header was detected.'});
+		{ok, Headers1} ->
+			State = send_response(State0, Stream, StatusCode, Headers1, Body),
+			commands(State, Stream, Tail)
+	end;
 %% Send response headers.
 commands(State0, Stream, [{headers, StatusCode, Headers}|Tail]) ->
-	State = send_headers(State0, Stream, nofin, StatusCode, Headers),
-	commands(State, Stream, Tail);
+	case maybe_invalid_response_headers(Headers, State0) of
+		error_terminate ->
+			close_stream(State0, Stream, {internal_error, invalid_response_header,
+				'An invalid response header was detected.'});
+		{ok, Headers1} ->
+			State = send_headers(State0, Stream, nofin, StatusCode, Headers1),
+			commands(State, Stream, Tail)
+	end;
 %%% Send a response body chunk.
 commands(State0=#state{backend=QuicBackend, conn=Conn},
 		Stream=#stream{id=StreamID}, [{data, IsFin, Data}|Tail]) ->
@@ -808,19 +833,25 @@ commands(State0=#state{backend=QuicBackend, conn=Conn},
 %%% Send trailers.
 commands(State0=#state{backend=QuicBackend, conn=Conn, http3_machine=HTTP3Machine0},
 		Stream=#stream{id=StreamID}, [{trailers, Trailers}|Tail]) ->
-	State = case cow_http3_machine:prepare_trailers(
-			StreamID, HTTP3Machine0, maps:to_list(Trailers)) of
-		{trailers, HeaderBlock, Instrs, HTTP3Machine} ->
-			State1 = send_instructions(State0#state{http3_machine=HTTP3Machine}, Instrs),
-			ok = maybe_socket_error(State1,
-				QuicBackend:send(Conn, StreamID, fin, cow_http3:headers(HeaderBlock))),
-			State1;
-		{no_trailers, HTTP3Machine} ->
-			ok = maybe_socket_error(State0,
-				QuicBackend:send(Conn, StreamID, fin, cow_http3:data(<<>>))),
-			State0#state{http3_machine=HTTP3Machine}
-	end,
-	commands(State, Stream, Tail);
+	case maybe_invalid_response_headers(Trailers, State0) of
+		error_terminate ->
+			close_stream(State0, Stream, {internal_error, invalid_response_header,
+				'An invalid response header was detected in trailers.'});
+		{ok, Trailers1} ->
+			State = case cow_http3_machine:prepare_trailers(
+					StreamID, HTTP3Machine0, maps:to_list(Trailers1)) of
+				{trailers, HeaderBlock, Instrs, HTTP3Machine} ->
+					State1 = send_instructions(State0#state{http3_machine=HTTP3Machine}, Instrs),
+					ok = maybe_socket_error(State1,
+						QuicBackend:send(Conn, StreamID, fin, cow_http3:headers(HeaderBlock))),
+					State1;
+				{no_trailers, HTTP3Machine} ->
+					ok = maybe_socket_error(State0,
+						QuicBackend:send(Conn, StreamID, fin, cow_http3:data(<<>>))),
+					State0#state{http3_machine=HTTP3Machine}
+			end,
+			commands(State, Stream, Tail)
+	end;
 %% @todo Implement push promises.
 commands(State, Stream, [{push, _, _, _, _, _, _, _}|Tail]) ->
 	commands(State, Stream, Tail);
@@ -848,37 +879,55 @@ commands(State, Stream, [Error = {internal_error, _, _}|_Tail]) ->
 %% @todo Make sure we error out when the feature is disabled.
 commands(State0, Stream0=#stream{id=StreamID},
 		[{switch_protocol, Headers, cowboy_webtransport, WTState=#{}}|Tail]) ->
-	State = info(stream_store(State0, Stream0), StreamID, {headers, 200, Headers}),
-	#state{http3_machine=HTTP3Machine0} = State,
-	Stream1 = #stream{state=StreamState} = stream_get(State, StreamID),
-	%% The stream becomes a WT session at that point. It is the
-	%% parent stream of all streams in this WT session. The
-	%% cowboy_stream state is kept because it will be needed
-	%% to terminate the stream properly.
-	HTTP3Machine = cow_http3_machine:become_webtransport_session(StreamID, HTTP3Machine0),
-	Stream = Stream1#stream{
-		status={wt_session, normal},
-		state={cowboy_webtransport, WTState#{stream_state => StreamState}}
-	},
-	%% @todo We must propagate the buffer to capsule handling if any.
-	commands(State#state{http3_machine=HTTP3Machine}, Stream, Tail);
+	case maybe_invalid_response_headers(Headers, State0) of
+		error_terminate ->
+			close_stream(State0, Stream0, {internal_error, invalid_response_header,
+				'An invalid response header was detected when switching protocols.'});
+		{ok, Headers1} ->
+			State = info(stream_store(State0, Stream0), StreamID, {headers, 200, Headers1}),
+			#state{http3_machine=HTTP3Machine0} = State,
+			Stream1 = #stream{state=StreamState} = stream_get(State, StreamID),
+			%% The stream becomes a WT session at that point. It is the
+			%% parent stream of all streams in this WT session. The
+			%% cowboy_stream state is kept because it will be needed
+			%% to terminate the stream properly.
+			HTTP3Machine = cow_http3_machine:become_webtransport_session(StreamID, HTTP3Machine0),
+			Stream = Stream1#stream{
+				status={wt_session, normal},
+				state={cowboy_webtransport, WTState#{stream_state => StreamState}}
+			},
+			%% @todo We must propagate the buffer to capsule handling if any.
+			commands(State#state{http3_machine=HTTP3Machine}, Stream, Tail)
+	end;
 %% There are two data_delivery: stream_handlers and relay.
 %% The former just has the data go through stream handlers
 %% like normal requests. The latter relays data directly.
 commands(State0, Stream0=#stream{id=StreamID},
 		[{switch_protocol, Headers, _Mod, ModState=#{data_delivery := relay}}|Tail]) ->
-	State = info(stream_store(State0, Stream0), StreamID, {headers, 200, Headers}),
-	Stream1 = #stream{status=normal} = stream_get(State, StreamID),
-	#{data_delivery_pid := RelayPid} = ModState,
-	%% We do not set data_delivery_flow because it is managed by quicer
-	%% and we do not have an easy way to modify it.
-	Stream = Stream1#stream{status={relaying, normal, RelayPid}},
-	commands(State, Stream, Tail);
+	case maybe_invalid_response_headers(Headers, State0) of
+		error_terminate ->
+			close_stream(State0, Stream0, {internal_error, invalid_response_header,
+				'An invalid response header was detected when switching protocols.'});
+		{ok, Headers1} ->
+			State = info(stream_store(State0, Stream0), StreamID, {headers, 200, Headers1}),
+			Stream1 = #stream{status=normal} = stream_get(State, StreamID),
+			#{data_delivery_pid := RelayPid} = ModState,
+			%% We do not set data_delivery_flow because it is managed by quicer
+			%% and we do not have an easy way to modify it.
+			Stream = Stream1#stream{status={relaying, normal, RelayPid}},
+			commands(State, Stream, Tail)
+	end;
 commands(State0, Stream0=#stream{id=StreamID},
 		[{switch_protocol, Headers, _Mod, _ModState}|Tail]) ->
-	State = info(stream_store(State0, Stream0), StreamID, {headers, 200, Headers}),
-	Stream = stream_get(State, StreamID),
-	commands(State, Stream, Tail);
+	case maybe_invalid_response_headers(Headers, State0) of
+		error_terminate ->
+			close_stream(State0, Stream0, {internal_error, invalid_response_header,
+				'An invalid response header was detected when switching protocols.'});
+		{ok, Headers1} ->
+			State = info(stream_store(State0, Stream0), StreamID, {headers, 200, Headers1}),
+			Stream = stream_get(State, StreamID),
+			commands(State, Stream, Tail)
+	end;
 %% Set options dynamically.
 commands(State, Stream, [{set_options, _Opts}|Tail]) ->
 	commands(State, Stream, Tail);
@@ -962,6 +1011,15 @@ headers_to_list(Headers0=#{<<"set-cookie">> := SetCookies}) ->
 	Headers ++ [{<<"set-cookie">>, Value} || Value <- SetCookies];
 headers_to_list(Headers) ->
 	maps:to_list(Headers).
+
+maybe_invalid_response_headers(Headers, #state{opts=Opts}) ->
+	case maps:get(invalid_response_headers, Opts, error_terminate) of
+		error_terminate ->
+			cowboy_http2:validate_response_headers(
+				maps:next(maps:iterator(Headers)), #{});
+		ignore ->
+			{ok, Headers}
+	end.
 
 %% @todo We would open unidi streams here if we only open on-demand.
 %% No instructions.
