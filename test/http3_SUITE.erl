@@ -37,9 +37,204 @@ groups() ->
 
 init_routes(_) -> [
 	{"localhost", [
-		{"/", hello_h, []}
+		{"/", hello_h, []},
+		{"/reply", resp_invalid_headers_h, []},
+		{"/reply_name", resp_invalid_headers_h, []},
+		{"/inform", resp_invalid_headers_h, []},
+		{"/stream_reply", resp_invalid_headers_h, []},
+		{"/stream_trailers", resp_invalid_headers_h, []},
+		{"/switch_protocol", resp_invalid_headers_h, []},
+		{"/set_cookie", resp_invalid_headers_h, []},
+		{"/set_cookie_bad", resp_invalid_headers_h, []}
 	]}
 ].
+
+invalid_response_headers_reply(Config) ->
+	doc("A response field value that is not field-content "
+		"resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/reply">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_reply_name(Config) ->
+	doc("A response field name that is not a lowercase token "
+		"resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/reply_name">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_reply_ignore(Config) ->
+	doc("invalid_response_headers ignore sends the field as given."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{invalid_response_headers => ignore}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/reply">>),
+		Fields = do_response_fields(StreamRef),
+		{<<"x-test">>, <<"bad\r\nvalue">>} = lists:keyfind(<<"x-test">>, 1, Fields)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_inform(Config) ->
+	doc("An invalid field in an informational response resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/inform">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_stream_reply(Config) ->
+	doc("An invalid field in the headers command resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/stream_reply">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_stream_trailers(Config) ->
+	doc("An invalid trailer field resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/stream_trailers">>,
+			[{<<"te">>, <<"trailers">>}]),
+		[{<<":status">>, <<"200">>}|_] = do_response_fields(StreamRef),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_switch_protocol(Config) ->
+	doc("An invalid field on a protocol switch resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/switch_protocol">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_set_cookie(Config) ->
+	doc("Each set-cookie element is its own field value."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/set_cookie">>),
+		Fields = do_response_fields(StreamRef),
+		[<<"id=1; Path=/a b">>, <<"other=2">>] = lists:sort(
+			[V || {<<"set-cookie">>, V} <- Fields])
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_set_cookie_bad(Config) ->
+	doc("A set-cookie element that is not field-content resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"GET">>, <<"/set_cookie_bad">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_set_cookie_string(Config) ->
+	doc("A set-cookie character list or a non-iodata element resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{
+		env => #{dispatch => cowboy_router:compile([{'_', []}])},
+		stream_handlers => [stream_handler_set_cookie_string_h]
+	}),
+	try
+		{_Conn1, StreamRef1} = do_request(H3Config, <<"GET">>, <<"/set_cookie_string">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef1),
+		{_Conn2, StreamRef2} = do_request(H3Config, <<"GET">>, <<"/set_cookie_bad_element">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef2)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+invalid_response_headers_early_error(Config) ->
+	doc("An invalid field on an early error resets the stream."),
+	Ref = ?FUNCTION_NAME,
+	H3Config = do_listen(Ref, Config, #{
+		stream_handlers => [stream_handler_invalid_headers_h]
+	}),
+	try
+		{_Conn, StreamRef} = do_request(H3Config, <<"TRACE">>, <<"/">>),
+		#{reason := h3_internal_error}
+			= rfc9114_SUITE:do_wait_stream_aborted(StreamRef)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+do_listen(Ref, Config, ProtoOpts0) ->
+	ProtoOpts = case maps:is_key(env, ProtoOpts0) of
+		true -> ProtoOpts0;
+		false -> ProtoOpts0#{
+			env => #{dispatch => cowboy_router:compile(init_routes(Config))}
+		}
+	end,
+	cowboy_test:init_http3(Ref, ProtoOpts, Config).
+
+do_request(Config, Method, Path) ->
+	do_request(Config, Method, Path, []).
+
+do_request(Config, Method, Path, Extra) ->
+	#{conn := Conn} = rfc9114_SUITE:do_connect(Config),
+	{ok, StreamRef} = quicer:start_stream(Conn, #{}),
+	{ok, Encoded, _, _} = cow_qpack:encode_field_section([
+		{<<":method">>, Method},
+		{<<":scheme">>, <<"https">>},
+		{<<":authority">>, <<"localhost">>},
+		{<<":path">>, Path}
+		|Extra
+	], 0, cow_qpack:init(encoder)),
+	{ok, _} = quicer:send(StreamRef, [
+		<<1>>,
+		cow_http3:encode_int(iolist_size(Encoded)),
+		Encoded
+	], ?QUIC_SEND_FLAG_FIN),
+	{Conn, StreamRef}.
+
+do_response_fields(StreamRef) ->
+	{ok, Data} = rfc9114_SUITE:do_receive_data(StreamRef),
+	{HLenEnc, HLenBits} = rfc9114_SUITE:do_guess_int_encoding(Data),
+	<<
+		1,
+		HLenEnc:2, HLen:HLenBits,
+		Encoded:HLen/bytes,
+		_Rest/bits
+	>> = Data,
+	{ok, Fields, _, _} = cow_qpack:decode_field_section(Encoded, 0,
+		cow_qpack:init(decoder)),
+	Fields.
 
 max_authority_length_authority_pseudo_header(Config) ->
 	doc("Confirm the max_authority_length option correctly limits "

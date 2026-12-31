@@ -17,6 +17,9 @@
 -export([init/6]).
 -export([init/10]).
 -export([init/12]).
+
+%% Called by cowboy_http3. HTTP/1 has its own walker.
+-export([validate_response_headers/2]).
 -export([loop/2]).
 
 -export([system_continue/3]).
@@ -1297,6 +1300,9 @@ maybe_invalid_response_headers(Headers, #state{opts=Opts}) ->
 			{ok, Headers}
 	end.
 
+-spec validate_response_headers(none | {binary(), term(), maps:iterator()}, map())
+	-> {ok, map()} | error_terminate.
+
 %% Each set-cookie list element is its own field value.
 validate_response_headers({<<"set-cookie">>, Values, It}, Acc)
 		when is_list(Values) ->
@@ -1307,7 +1313,8 @@ validate_response_headers({<<"set-cookie">>, Values, It}, Acc)
 	catch error:_ ->
 		error_terminate
 	end;
-%% HTTP/2 field names must be lowercase tokens. (RFC9113 8.2.1)
+%% HTTP/2 and HTTP/3 field names must be lowercase tokens.
+%% (RFC9113 8.2.1, RFC9114 4.2)
 validate_response_headers({Name, Value, It}, Acc) ->
 	try Acc#{cow_http:ensure_token_lowercase(Name) =>
 			cow_http:ensure_field_value(iolist_to_binary(Value))} of
