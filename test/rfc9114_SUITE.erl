@@ -74,6 +74,96 @@ quic_default_backend(Config) ->
 		cowboy_test:stop_group(Ref)
 	end.
 
+max_authority_length_authority_pseudo_header(Config) ->
+	doc("Confirm the max_authority_length option correctly limits "
+		"the length of the authority component in the :authority "
+		"pseudo-header. (RFC9114 4.3.1)"),
+	Ref = ?FUNCTION_NAME,
+	H3Config = cowboy_test:init_http3(Ref, #{
+		env => #{dispatch => cowboy_router:compile(init_routes(Config))},
+		max_authority_length => 9
+	}, Config),
+	try
+		%% At the limit.
+		#{conn := Conn1} = do_connect(H3Config),
+		{ok, StreamRef1} = quicer:start_stream(Conn1, #{}),
+		{ok, Encoded1, _EncData1, _EncSt1} = cow_qpack:encode_field_section([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"https">>},
+			{<<":authority">>, <<"localhost">>},
+			{<<":path">>, <<"/">>}
+		], 0, cow_qpack:init(encoder)),
+		{ok, _} = quicer:send(StreamRef1, [
+			<<1>>,
+			cow_http3:encode_int(iolist_size(Encoded1)),
+			Encoded1
+		], ?QUIC_SEND_FLAG_FIN),
+		#{headers := #{<<":status">> := <<"200">>}}
+			= do_receive_response(StreamRef1),
+		%% Over the limit.
+		#{conn := Conn2} = do_connect(H3Config),
+		{ok, StreamRef2} = quicer:start_stream(Conn2, #{}),
+		{ok, Encoded2, _EncData2, _EncSt2} = cow_qpack:encode_field_section([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"https">>},
+			{<<":authority">>, <<"localhostx">>},
+			{<<":path">>, <<"/">>}
+		], 0, cow_qpack:init(encoder)),
+		{ok, _} = quicer:send(StreamRef2, [
+			<<1>>,
+			cow_http3:encode_int(iolist_size(Encoded2)),
+			Encoded2
+		], ?QUIC_SEND_FLAG_FIN),
+		#{reason := h3_message_error} = do_wait_stream_aborted(StreamRef2)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
+max_authority_length_host_header(Config) ->
+	doc("Confirm the max_authority_length option correctly limits "
+		"the length of the authority component in the host header. "
+		"(RFC9114 4.3.1, RFC9110 7.2)"),
+	Ref = ?FUNCTION_NAME,
+	H3Config = cowboy_test:init_http3(Ref, #{
+		env => #{dispatch => cowboy_router:compile(init_routes(Config))},
+		max_authority_length => 9
+	}, Config),
+	try
+		%% At the limit.
+		#{conn := Conn1} = do_connect(H3Config),
+		{ok, StreamRef1} = quicer:start_stream(Conn1, #{}),
+		{ok, Encoded1, _EncData1, _EncSt1} = cow_qpack:encode_field_section([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"https">>},
+			{<<":path">>, <<"/">>},
+			{<<"host">>, <<"localhost">>}
+		], 0, cow_qpack:init(encoder)),
+		{ok, _} = quicer:send(StreamRef1, [
+			<<1>>,
+			cow_http3:encode_int(iolist_size(Encoded1)),
+			Encoded1
+		], ?QUIC_SEND_FLAG_FIN),
+		#{headers := #{<<":status">> := <<"200">>}}
+			= do_receive_response(StreamRef1),
+		%% Over the limit.
+		#{conn := Conn2} = do_connect(H3Config),
+		{ok, StreamRef2} = quicer:start_stream(Conn2, #{}),
+		{ok, Encoded2, _EncData2, _EncSt2} = cow_qpack:encode_field_section([
+			{<<":method">>, <<"GET">>},
+			{<<":scheme">>, <<"https">>},
+			{<<":path">>, <<"/">>},
+			{<<"host">>, <<"localhostx">>}
+		], 0, cow_qpack:init(encoder)),
+		{ok, _} = quicer:send(StreamRef2, [
+			<<1>>,
+			cow_http3:encode_int(iolist_size(Encoded2)),
+			Encoded2
+		], ?QUIC_SEND_FLAG_FIN),
+		#{reason := h3_message_error} = do_wait_stream_aborted(StreamRef2)
+	after
+		cowboy_test:stop_group(Ref)
+	end.
+
 get_set_env(Config) ->
 	doc("get_env and set_env use the Corral protocol options."),
 	Ref = ?FUNCTION_NAME,
