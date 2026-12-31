@@ -76,7 +76,7 @@ endif
 # test compile does not define CORRAL on these platforms.
 
 ifneq ($(filter $(PLATFORM),msys2 freebsd),)
-CT_SUITES := $(filter-out draft_h3_webtransport rfc9114 rfc9204 rfc9220,$(CT_SUITES))
+CT_SUITES := $(filter-out draft_h3_webtransport http3 rfc9114 rfc9204 rfc9220,$(CT_SUITES))
 endif
 
 # Compile options.
