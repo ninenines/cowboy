@@ -1413,7 +1413,7 @@ stream_stop_sending_remote(State=#state{backend=QuicBackend, conn=Conn, http3_ma
 	case Result of
 		%% Client no longer interested in the response.
 		ok ->
-			QuicBackend:reset_stream(Conn, StreamID, cow_http3:error_to_code(h3_request_canceled)),
+			QuicBackend:reset_stream(Conn, StreamID, cow_http3:error_to_code(h3_request_cancelled)),
 			{closed, HTTP3Machine} = cow_http3_machine:discard_stream(StreamID, HTTP3Machine1),
 			%% @todo We probably need a proper "request canceled" error for all protocols.
 			terminate_stream(State#state{http3_machine=HTTP3Machine}, Stream, cow_http3:code_to_error(AppErrno));
