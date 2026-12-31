@@ -38,6 +38,7 @@
 	max_decode_table_size => 0..16#3fffffffffffffff,
 	max_encode_blocked_streams => 0..16#3fffffffffffffff,
 	max_encode_table_size => 0..16#3fffffffffffffff,
+	max_authority_length => non_neg_integer(),
 	max_ignored_frame_size_received => non_neg_integer() | infinity,
 	metrics_callback => cowboy_metrics_h:metrics_callback(),
 	metrics_req_filter => fun((cowboy_req:req()) -> map()),
@@ -537,7 +538,18 @@ headers_frame(State, Stream, IsFin, Headers, PseudoHeaders, BodyLen) ->
 	{<<"host">>, Authority} = lists:keyfind(<<"host">>, 1, Headers),
 	headers_frame_parse_host(State, Stream, IsFin, Headers, PseudoHeaders, BodyLen, Authority).
 
-headers_frame_parse_host(State=#state{ref=Ref, peer=Peer, sock=Sock, cert=Cert},
+headers_frame_parse_host(State=#state{opts=Opts}, Stream, IsFin, Headers,
+		PseudoHeaders, BodyLen, Authority) ->
+	case byte_size(Authority) > maps:get(max_authority_length, Opts, 255) of
+		true ->
+			close_stream(State, Stream, {stream_error, h3_message_error,
+				'The request authority is longer than configuration allows. (RFC9114 4.3.1)'});
+		false ->
+			headers_frame_parse_host1(State, Stream, IsFin, Headers,
+				PseudoHeaders, BodyLen, Authority)
+	end.
+
+headers_frame_parse_host1(State=#state{ref=Ref, peer=Peer, sock=Sock, cert=Cert},
 		Stream=#stream{id=StreamID}, IsFin, Headers,
 		PseudoHeaders=#{method := Method, scheme := Scheme, path := PathWithQs},
 		BodyLen, Authority) ->
