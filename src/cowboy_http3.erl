@@ -39,6 +39,7 @@
 	max_encode_blocked_streams => 0..16#3fffffffffffffff,
 	max_encode_table_size => 0..16#3fffffffffffffff,
 	max_authority_length => non_neg_integer(),
+	max_headers => non_neg_integer(),
 	max_ignored_frame_size_received => non_neg_integer() | infinity,
 	metrics_callback => cowboy_metrics_h:metrics_callback(),
 	metrics_req_filter => fun((cowboy_req:req()) -> map()),
