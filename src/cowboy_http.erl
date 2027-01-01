@@ -82,7 +82,8 @@
 	path = undefined :: binary(),
 	qs = undefined :: binary(),
 	version = undefined :: cowboy:http_version(),
-	headers = undefined :: cowboy:http_headers() | undefined,
+	%% A list of fields, newest first, until the header block ends.
+	headers = undefined :: cowboy:http_headers() | [{binary(), binary()}] | undefined,
 	num_headers = 0 :: non_neg_integer(),
 	name = undefined :: binary() | undefined
 }).
@@ -238,6 +239,14 @@ before_loop(State=#state{opts=#{hibernate := true}}) ->
 before_loop(State) ->
 	loop(State).
 
+%% The socket already delivered a binary. Appending it to an empty
+%% buffer would allocate a second copy of the same bytes.
+-spec append_buffer(binary(), binary()) -> binary().
+append_buffer(<<>>, Data) ->
+	Data;
+append_buffer(Buffer, Data) ->
+	<<Buffer/binary, Data/binary>>.
+
 next_request(State0=#state{buffer=Buffer}) ->
 	%% Switch back to the request_timeout.
 	State1 = set_timeout(State0, request_timeout),
@@ -263,7 +272,7 @@ loop(State=#state{parent=Parent, socket=Socket, transport=Transport, opts=Opts,
 		%% Socket messages.
 		{OK, Socket, Data} when OK =:= element(1, Messages) ->
 			State1 = maybe_resize_buffer(State, Data),
-			parse(<< Buffer/binary, Data/binary >>, State1);
+			parse(append_buffer(Buffer, Data), State1);
 		{Closed, Socket} when Closed =:= element(2, Messages) ->
 			terminate(State, {socket_error, closed, 'The socket has been closed.'});
 		{Error, Socket, Reason} when Error =:= element(3, Messages) ->
@@ -665,7 +674,7 @@ parse_version(_, State, _, _, _, _) ->
 
 before_parse_headers(Rest, State, M, A, P, Q, V) ->
 	parse_header(Rest, State#state{in_state=#ps_header{
-		method=M, authority=A, path=P, qs=Q, version=V}}, #{}, 0).
+		method=M, authority=A, path=P, qs=Q, version=V}}, [], 0).
 
 %% Headers.
 
@@ -678,8 +687,8 @@ parse_header(<< $\n, _/bits >>, State=#state{in_state=PS}, Headers, Num) ->
 parse_header(Rest, State=#state{in_state=PS}, Headers, Num) when byte_size(Rest) < 2 ->
 	{more, State#state{buffer=Rest, in_state=PS#ps_header{
 		headers=Headers, num_headers=Num}}};
-parse_header(<< $\r, $\n, Rest/bits >>, S, Headers, _) ->
-	request(Rest, S, Headers);
+parse_header(<< $\r, $\n, Rest/bits >>, S, Headers, Num) ->
+	request(Rest, S, build_headers(Headers, Num));
 parse_header(Buffer, State=#state{opts=Opts, in_state=PS}, Headers, Num) ->
 	MaxHeaders = maps:get(max_headers, Opts, 100),
 	if
@@ -716,15 +725,29 @@ parse_header_colon(Buffer, State=#state{opts=Opts, in_state=PS}, Headers, Num) -
 						{connection_error, protocol_error,
 							'A header line is missing a colon separator. (RFC7230 3.2.4)'})
 			end;
+		{lower, Len} ->
+			<< Name:Len/binary, $:, Rest/bits >> = Buffer,
+			parse_hd_before_value(Rest, State, Headers, Num, maybe_copy(Name));
 		_ ->
 			parse_hd_name(Buffer, State, Headers, Num, <<>>)
 	end.
 
+match_colon(<< $:, _/bits >>, 0) ->
+	0;
 match_colon(<< $:, _/bits >>, N) ->
-	N;
-match_colon(<< _, Rest/bits >>, N) ->
+	{lower, N};
+match_colon(<< C, Rest/bits >>, N) when ?IS_LTOKEN(C) ->
 	match_colon(Rest, N + 1);
+match_colon(<< _, Rest/bits >>, N) ->
+	match_colon_any(Rest, N + 1);
 match_colon(_, _) ->
+	nomatch.
+
+match_colon_any(<< $:, _/bits >>, N) ->
+	N;
+match_colon_any(<< _, Rest/bits >>, N) ->
+	match_colon_any(Rest, N + 1);
+match_colon_any(_, _) ->
 	nomatch.
 
 parse_hd_name(<< $:, Rest/bits >>, State, H, Num, SoFar) when SoFar =/= <<>> ->
@@ -796,13 +819,8 @@ parse_hd_value(Buffer, S=#state{in_state=PS}, Headers0, Num, Name, Len) ->
 	case is_hd_value(Value0) of
 		true ->
 			Value = maybe_copy(clean_value_ws_end(Value0, Len - 1)),
-			Headers = case maps:get(Name, Headers0, undefined) of
-				undefined -> Headers0#{Name => Value};
-				%% The cookie header does not use proper HTTP header lists.
-				Value1 when Name =:= <<"cookie">> -> Headers0#{Name => << Value1/binary, "; ", Value/binary >>};
-				Value1 -> Headers0#{Name => << Value1/binary, ", ", Value/binary >>}
-			end,
-			parse_header(Rest, S, Headers, Num + 1);
+			%% Newest first. build_headers/1 joins duplicates in arrival order.
+			parse_header(Rest, S, [{Name, Value}|Headers0], Num + 1);
 		false ->
 			error_terminate(400, S#state{in_state=PS#ps_header{headers=Headers0, num_headers=Num}},
 				{connection_error, protocol_error,
@@ -866,16 +884,40 @@ clean_value_ws_end_test_() ->
 				"text/html;level=2;q=0.4, */*;q=0.5">>}
 	],
 	[{V, fun() -> R = clean_value_ws_end(V, byte_size(V) - 1) end} || {V, R} <- Tests].
-
-horse_clean_value_ws_end() ->
-	horse:repeat(200000,
-		clean_value_ws_end(
-			<<"text/*;q=0.3, text/html;q=0.7, text/html;level=1, "
-				"text/html;level=2;q=0.4, */*;q=0.5          ">>,
-			byte_size(<<"text/*;q=0.3, text/html;q=0.7, text/html;level=1, "
-				"text/html;level=2;q=0.4, */*;q=0.5          ">>) - 1)
-	).
 -endif.
+
+%% The field list is newest-first. Unique names become a map in one
+%% step. Duplicates are joined in arrival order: cookie with "; ",
+%% every other field with ", ".
+build_headers(undefined) ->
+	#{};
+build_headers(Headers) when is_map(Headers) ->
+	Headers;
+build_headers(List) ->
+	build_headers(List, length(List)).
+
+build_headers(List, Num) ->
+	Map = maps:from_list(List),
+	case map_size(Map) =:= Num of
+		true ->
+			Map;
+		false ->
+			join_headers(lists:reverse(List), #{})
+	end.
+
+join_headers([], Acc) ->
+	Acc;
+join_headers([{Name, Value}|Tail], Acc) ->
+	Acc1 = case Acc of
+		%% The cookie header does not use proper HTTP header lists.
+		#{Name := Value1} when Name =:= <<"cookie">> ->
+			Acc#{Name => << Value1/binary, "; ", Value/binary >>};
+		#{Name := Value1} ->
+			Acc#{Name => << Value1/binary, ", ", Value/binary >>};
+		_ ->
+			Acc#{Name => Value}
+	end,
+	join_headers(Tail, Acc1).
 
 request(Buffer, State=#state{transport=Transport,
 		in_state=PS=#ps_header{authority=Authority, version=Version}}, Headers) ->
@@ -1760,10 +1802,7 @@ error_terminate(StatusCode, State=#state{ref=Ref, peer=Peer, in_state=StreamStat
 			path => Path,
 			qs => Qs,
 			version => Version,
-			headers => case ReqHeaders of
-				undefined -> #{};
-				_ -> ReqHeaders
-			end
+			headers => build_headers(ReqHeaders)
 		}
 	end,
 	early_error(StatusCode, State, Reason, PartialReq, #{<<"connection">> => <<"close">>}),
